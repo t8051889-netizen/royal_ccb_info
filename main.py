@@ -46,8 +46,7 @@ if not PUBLIC_URL:
 if not CLUB_GROUP:
     raise SystemExit("Не задана переменная окружения CLUB_GROUP")
 if not VK_CLIENT_ID:
-    logger.warning("VK_CLIENT_ID не задан — кнопка «Подключить в 1 клик» работать не будет, "
-                   "только ручной /подключить")
+    logger.warning("VK_CLIENT_ID не задан — кнопка «Подключить в 1 клик» работать не будет, только ручной /подключить")
 
 bot = Bot(token=BOT_TOKEN)
 
@@ -83,7 +82,6 @@ async def vk_raw(method: str, token: str, **params):
 
 
 async def vk_send(peer_id: int, text: str, keyboard: str = None) -> None:
-    logger.info(f"Отправка peer {peer_id}: {text[:80]!r} (клавиатура: {'да' if keyboard else 'нет'})")
     params = {
         "peer_id": peer_id,
         "message": text,
@@ -92,9 +90,10 @@ async def vk_send(peer_id: int, text: str, keyboard: str = None) -> None:
     }
     if keyboard:
         params["keyboard"] = keyboard
+    logger.info(f"Отправка peer {peer_id}: {text[:80]!r} (клавиатура: {'да' if keyboard else 'нет'})")
     _, err = await vk_raw("messages.send", BOT_TOKEN, **params)
     if err:
-        logger.warning(f"Не отправлено сообщение peer {peer_id}: {err.get('error_code')}")
+        logger.warning(f"Не отправлено сообщение peer {peer_id}: {err}")
 
 
 async def resolve_group_info(query: str):
@@ -253,8 +252,6 @@ async def handle_vk_callback(request: web.Request) -> web.Response:
         logger.warning(f"Callback club{group_id}: неверный secret — событие проигнорировано")
         return web.Response(text="ok")
 
-    # Секрет верный, значит сервер реально подключён в VK:
-    # чиним «застрявший» флаг подтверждения из старых версий
     if not srv.get("confirmed", 0):
         await db.set_confirmed(group_id, 1)
         logger.info(f"Callback club{group_id}: сервер подтверждён по secret автоматически")
@@ -411,7 +408,7 @@ def _cb(label: str, cmd: str, color: str, gid: int = 0) -> dict:
     if gid:
         payload["gid"] = gid
     return {
-        "action": {"type": "callback", "label": label,
+        "action": {"type": "text", "label": label,
                    "payload": json.dumps(payload, ensure_ascii=False)},
         "color": color,
     }
@@ -558,30 +555,100 @@ async def is_club_member(uid: int) -> bool:
     return bool(r.get("member") if isinstance(r, dict) else r)
 
 
+async def handle_button(uid: int, peer: int, cmd: str, gid: int) -> None:
+    """Единый обработчик нажатий кнопок (и callback, и текстовых)."""
+    if cmd == "noop":
+        return
+    if cmd == "connect":
+        await vk_send(peer, HELP_CONNECT)
+        return
+    if cmd == "my":
+        servers = await db.get_servers_by_owner(uid)
+        if not servers:
+            await vk_send(peer, "У вас пока нет подключённых сообществ.", kb_main())
+            return
+        for srv in servers:
+            await vk_send(peer, f"⚙️ Сообщество: {srv['name']} (club{srv['group_id']})\n"
+                                f"🌐 Сервер: {get_callback_endpoint()}", kb_server(srv))
+        return
+    if cmd == "stats_all":
+        servers = await db.get_servers_by_owner(uid)
+        if not servers:
+            await vk_send(peer, "У вас пока нет подключённых сообществ.", kb_main())
+            return
+        for srv in servers:
+            await vk_send(peer, await build_stats_text(srv))
+        return
+    if cmd in ("t_likes", "t_comments", "t_messages", "t_members", "stats", "off") and gid:
+        srv = await db.get_server(gid)
+        if not srv:
+            await vk_send(peer, "❌ Сообщество не найдено. Возможно, оно было отключено.")
+            return
+        if srv["owner_id"] != uid and uid not in SUPER_ADMINS:
+            await vk_send(peer, "⚠️ Управлять этим сообществом может только его владелец.")
+            return
+        if cmd == "stats":
+            await vk_send(peer, await build_stats_text(srv))
+            return
+        if cmd == "off":
+            if srv.get("community_token") and srv.get("api_server_id"):
+                _, d_err = await vk_raw("groups.deleteCallbackServer", srv["community_token"],
+                                        group_id=gid, server_id=srv["api_server_id"])
+                if d_err:
+                    logger.warning(f"deleteCallbackServer club{gid}: {d_err.get('error_code')}")
+            await db.delete_server(gid, uid, force=(uid in SUPER_ADMINS))
+            await vk_send(peer, f"🗑 Сообщество «{srv['name']}» отключено, Callback-сервер удалён из VK.")
+            return
+        field = {"t_likes": "notify_likes", "t_comments": "notify_comments",
+                 "t_messages": "notify_messages", "t_members": "notify_members"}[cmd]
+        new_val = 0 if srv[field] else 1
+        await db.set_notify_flag(gid, field, new_val)
+        srv = await db.get_server(gid)
+        await vk_send(peer, f"⚙️ {srv['name']}: оповещение {'включено ✅' if new_val else 'выключено ❌'}",
+                      kb_server(srv))
+        return
+    await vk_send(peer, "Неизвестная команда кнопки")
+
+
 @bot.on.message()
 async def on_message(message: Message):
-    text = (message.text or "").strip()
     uid = message.from_id
     peer = message.peer_id
+    text = (message.text or "").strip()
     lower = text.lower()
+
+    # Нажатие текстовой кнопки: приходит message_new с payload и пустым текстом
+    raw_payload = getattr(message, "payload", None)
+    if not raw_payload:
+        try:
+            raw_payload = message.get_payload_json()
+        except Exception:
+            raw_payload = None
+    if raw_payload:
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+        except Exception:
+            payload = {}
+        if isinstance(payload, dict) and payload.get("cmd"):
+            logger.info(f"Нажата кнопка от user {uid}: cmd={payload.get('cmd')}, gid={payload.get('gid')}")
+            await handle_button(uid, peer, str(payload.get("cmd", "")), int(payload.get("gid") or 0))
+            return
 
     if not text:
         return
 
-    # Устойчиво к опечаткам вроде "/ start" и лишним пробелам
-    compact = lower.replace(" ", "")
-    if compact in ("/start", "start", "/начать", "начать"):
+    if lower.split() and lower.split()[0].replace(" ", "") in ("/start", "start", "начать"):
         if not await is_club_member(uid):
             await vk_send(peer, GATE.format(club_link=f"https://vk.ru/{CLUB_GROUP}"))
             return
         await vk_send(peer, WELCOME, kb_main())
         return
 
-    if compact in ("/помощь", "помощь", "/help", "help"):
+    if lower.split() and lower.split()[0].replace(" ", "") in ("/помощь", "/help", "помощь"):
         await vk_send(peer, HELP_CONNECT, kb_main())
         return
 
-    if compact.startswith("/подключить"):
+    if lower.replace(" ", "").startswith("/подключить"):
         parts = text.split()
         if len(parts) < 3:
             await vk_send(peer, HELP_CONNECT)
@@ -614,7 +681,7 @@ async def on_message(message: Message):
             ), kb_server(srv))
         return
 
-    if compact == "/сюда":
+    if lower.replace(" ", "") == "/сюда":
         if uid not in SUPER_ADMINS:
             await vk_send(peer, "⛔ Команда доступна только супер-админам.")
             return
@@ -622,7 +689,7 @@ async def on_message(message: Message):
         await vk_send(peer, "✅ Уведомления ваших сообществ теперь приходят в этот чат.")
         return
 
-    if compact in ("/стата", "/stats", "стата", "stats"):
+    if lower.replace(" ", "") in ("/стата", "/stats"):
         servers = await db.get_servers_by_owner(uid)
         if not servers:
             await vk_send(peer, "У вас пока нет подключённых сообществ.", kb_main())
@@ -667,73 +734,10 @@ async def on_callback(event: MessageEvent):
         payload = event.payload
         if isinstance(payload, str):
             payload = json.loads(payload or "{}")
-        cmd = payload.get("cmd", "")
-        gid = int(payload.get("gid") or 0)
-        uid = event.user_id
-        peer = event.peer_id
-
-        if cmd == "noop":
+        if not isinstance(payload, dict):
             return
-
-        if cmd == "connect":
-            await vk_send(peer, HELP_CONNECT)
-            return
-
-        if cmd == "my":
-            servers = await db.get_servers_by_owner(uid)
-            if not servers:
-                await vk_send(peer, "У вас пока нет подключённых сообществ.", kb_main())
-                return
-            for srv in servers:
-                await vk_send(peer, f"⚙️ Сообщество: {srv['name']} (club{srv['group_id']})\n"
-                                    f"🌐 Сервер: {get_callback_endpoint()}", kb_server(srv))
-            return
-
-        if cmd == "stats_all":
-            servers = await db.get_servers_by_owner(uid)
-            if not servers:
-                await vk_send(peer, "У вас пока нет подключённых сообществ.", kb_main())
-                return
-            for srv in servers:
-                await vk_send(peer, await build_stats_text(srv))
-            return
-
-        if cmd in ("t_likes", "t_comments", "t_messages", "t_members", "stats", "off") and gid:
-            srv = await db.get_server(gid)
-            if not srv:
-                await vk_send(peer, "❌ Сообщество не найдено. Возможно, оно было отключено.")
-                return
-            if srv["owner_id"] != uid and uid not in SUPER_ADMINS:
-                await vk_send(peer, "⚠️ Управлять этим сообществом может только его владелец.")
-                return
-
-            if cmd == "stats":
-                await vk_send(peer, await build_stats_text(srv))
-                return
-
-            if cmd == "off":
-                if srv.get("community_token") and srv.get("api_server_id"):
-                    _, d_err = await vk_raw("groups.deleteCallbackServer", srv["community_token"],
-                                            group_id=gid, server_id=srv["api_server_id"])
-                    if d_err:
-                        logger.warning(f"deleteCallbackServer club{gid}: {d_err.get('error_code')}")
-                await db.delete_server(gid, uid, force=(uid in SUPER_ADMINS))
-                await vk_send(peer, f"🗑 Сообщество «{srv['name']}» отключено, Callback-сервер удалён из VK.")
-                return
-
-            field = {"t_likes": "notify_likes", "t_comments": "notify_comments",
-                     "t_messages": "notify_messages", "t_members": "notify_members"}[cmd]
-            new_val = 0 if srv[field] else 1
-            await db.set_notify_flag(gid, field, new_val)
-            srv = await db.get_server(gid)
-            await vk_send(peer, f"⚙️ {srv['name']}: оповещение {'включено ✅' if new_val else 'выключено ❌'}",
-                          kb_server(srv))
-            return
-
-        try:
-            await event.show_snackbar("Неизвестная команда кнопки")
-        except Exception:
-            pass
+        await handle_button(event.user_id, event.peer_id,
+                            str(payload.get("cmd", "")), int(payload.get("gid") or 0))
     except Exception:
         logger.exception("Ошибка обработки callback-кнопки")
 
