@@ -2,12 +2,13 @@
 Callback Hub — личный радар активности сообществ ВКонтакте.
 
 Подключение «в 1 клик»: пользователь присылает ссылку на сообщество,
-жмёт кнопку, разрешает доступ в окне VK — бот сам обменивает код
-авторизации на ключ (Authorization Code Flow), создаёт Callback-сервер,
-включает события и забирает код подтверждения.
+жмёт кнопку, разрешает доступ в окне VK ID — бот сам создаёт Callback-сервер,
+включает события и забирает код подтверждения (authorization code flow, ключ сообщества).
 """
 import asyncio
+import base64
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -47,21 +48,20 @@ if not PUBLIC_URL:
     raise SystemExit("Не задана переменная окружения PUBLIC_URL")
 if not CLUB_GROUP:
     raise SystemExit("Не задана переменная окружения CLUB_GROUP")
-if not VK_CLIENT_ID:
-    logger.warning("VK_CLIENT_ID не задан — кнопка «Подключить в 1 клик» работать не будет, только ручной /подключить")
-if VK_CLIENT_ID and not VK_CLIENT_SECRET:
-    logger.warning("VK_CLIENT_SECRET не задан — обмен кода на ключ не сработает, кнопка «1 клик» сломается")
+if not VK_CLIENT_ID or not VK_CLIENT_SECRET:
+    logger.warning("VK_CLIENT_ID или VK_CLIENT_SECRET не заданы — кнопка «Подключить в 1 клик» "
+                   "работать не будет, только ручной /подключить")
 
 bot = Bot(token=BOT_TOKEN)
 
 CLUB_ID = 0
 CB_SERVER_TITLE = "Callback Hub Bot"
 VK_API = "https://api.vk.ru/method"
-VK_OAUTH_AUTHORIZE = "https://oauth.vk.ru/authorize"
-VK_OAUTH_TOKEN = "https://oauth.vk.ru/access_token"
+VK_ID_AUTHORIZE = "https://id.vk.ru/authorize"
+VK_ID_TOKEN = "https://id.vk.ru/oauth2/auth"
 PENDING_TTL = 600  # секунд на прохождение авторизации
 
-_pending: dict = {}   # user_id -> {"gid": int, "gname": str, "ts": float}
+_pending: dict = {}   # user_id -> {"gid": int, "gname": str, "ts": float, "code_verifier": str}
 _name_cache: dict = {}
 
 
@@ -152,6 +152,34 @@ def actor_md(actor_id: int, name: str) -> str:
 
 async def get_actor_markdown(actor_id: int) -> str:
     return actor_md(actor_id, await get_actor_name(actor_id))
+
+
+# ---------- OAuth через VK ID (authorization code + PKCE) ----------
+
+def _make_pkce() -> tuple:
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    return verifier, challenge
+
+
+def build_oauth_link(uid: int, gid: int, gname: str) -> str:
+    verifier, challenge = _make_pkce()
+    p = _pending.setdefault(uid, {"gid": gid, "gname": gname, "ts": time.time()})
+    p["gid"] = gid
+    p["gname"] = gname
+    p["ts"] = time.time()
+    p["code_verifier"] = verifier
+    params = {
+        "client_id": VK_CLIENT_ID,
+        "redirect_uri": f"{PUBLIC_URL}/oauth",
+        "response_type": "code",
+        "scope": "manage",
+        "state": str(gid),
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    }
+    return VK_ID_AUTHORIZE + "?" + urllib.parse.urlencode(params)
 
 
 # ---------- Подключение сообщества (общий поток) ----------
@@ -427,26 +455,12 @@ def kb_main() -> str:
     ]}, ensure_ascii=False)
 
 
-def build_oauth_link(gid: int) -> str:
-    """Ссылка Authorization Code Flow: VK вернёт код на наш /oauth, бот обменяет его на ключ."""
-    params = {
-        "client_id": VK_CLIENT_ID,
-        "display": "page",
-        "redirect_uri": f"{PUBLIC_URL}/oauth",
-        "scope": "manage",
-        "response_type": "code",
-        "v": "5.199",
-        "state": str(gid),
-    }
-    return VK_OAUTH_AUTHORIZE + "?" + urllib.parse.urlencode(params)
-
-
-def kb_connect(gid: int, gname: str) -> str:
+def kb_connect(uid: int, gid: int, gname: str) -> str:
     buttons = []
     if VK_CLIENT_ID and VK_CLIENT_SECRET:
+        oauth_url = build_oauth_link(uid, gid, gname)
         buttons.append([{
-            "action": {"type": "open_link", "label": "✅ Подключить в 1 клик",
-                       "link": build_oauth_link(gid)},
+            "action": {"type": "open_link", "label": "✅ Подключить в 1 клик", "link": oauth_url},
         }])
     buttons.append([_cb(f"⚙️ {gname[:25]}", "noop", "secondary", gid)])
     return json.dumps({"one_time": True, "buttons": buttons}, ensure_ascii=False)
@@ -469,7 +483,7 @@ def kb_server(srv: dict) -> str:
     ]}, ensure_ascii=False)
 
 
-# ---------- OAuth: обмен кода на ключ ----------
+# ---------- OAuth: приём кода и обмен на ключ ----------
 
 RESULT_PAGE = """<!doctype html>
 <html lang="ru"><head><meta charset="utf-8">
@@ -479,60 +493,70 @@ RESULT_PAGE = """<!doctype html>
 body{font-family:-apple-system,Arial,sans-serif;background:#f2f3f5;display:flex;
 justify-content:center;align-items:center;min-height:100vh;margin:0}
 .card{background:#fff;border-radius:12px;padding:28px;max-width:420px;text-align:center;
-box-shadow:0 2px 12px rgba(0,0,0,.08);white-space:pre-wrap}
+box-shadow:0 2px 12px rgba(0,0,0,.08)}
 .ok{color:#4bb34b;font-size:20px;font-weight:600}
 .err{color:#e64646;font-size:16px}
-</style></head><body><div class="card"><div class="__CLS__">__TITLE__</div>__MSG__</div></body></html>"""
+</style></head><body><div class="card {cls}">{msg}</div></body></html>"""
 
 
-def _render_result(ok: bool, title: str, msg: str) -> web.Response:
-    html = (RESULT_PAGE
-            .replace("__CLS__", "ok" if ok else "err")
-            .replace("__TITLE__", title)
-            .replace("__MSG__", msg))
-    return web.Response(text=html, content_type="text/html")
+def _result_page(msg: str, ok: bool) -> web.Response:
+    return web.Response(
+        text=RESULT_PAGE.format(msg=msg, cls="ok" if ok else "err"),
+        content_type="text/html",
+    )
 
 
 async def oauth_callback(request: web.Request) -> web.Response:
-    """VK перебрасывает сюда с ?code=...&state=<gid> — обмениваем код на ключ и подключаем."""
+    """VK ID возвращает сюда authorization code, мы меняем его на ключ сообщества."""
     code = request.query.get("code")
     try:
         gid = int(request.query.get("state") or 0)
     except ValueError:
         gid = 0
-    if not code:
-        return _render_result(False, "Ошибка", "Код авторизации не получен. Начните подключение заново в боте.")
 
+    if not code:
+        return _result_page("Код авторизации не получен. Напишите боту ещё раз.", False)
+
+    p = None
+    for _, sess in _pending.items():
+        if sess.get("gid") == gid:
+            p = sess
+            break
+    if not p or time.time() - p["ts"] > PENDING_TTL:
+        return _result_page("Сессия истекла — отправьте боту ссылку на сообщество ещё раз.", False)
+
+    gname = p["gname"]
     async with aiohttp.ClientSession() as s:
-        async with s.get(VK_OAUTH_TOKEN, params={
+        async with s.post(VK_ID_TOKEN, json={
+            "grant_type": "authorization_code",
             "client_id": VK_CLIENT_ID,
             "client_secret": VK_CLIENT_SECRET,
             "redirect_uri": f"{PUBLIC_URL}/oauth",
             "code": code,
+            "code_verifier": p["code_verifier"],
         }, timeout=aiohttp.ClientTimeout(total=15)) as r:
             res = await r.json(content_type=None)
 
-    token = res.get("access_token")
-    uid = res.get("user_id")
-    if not token:
-        detail = res.get("error_description") or str(res)
-        logger.error(f"OAuth обмен кода не удался: {res}")
-        return _render_result(False, "Ошибка", f"VK не выдал ключ доступа:\n{detail}")
+    token = (res or {}).get("access_token")
+    try:
+        uid = int((res or {}).get("user_id") or 0)
+    except (TypeError, ValueError):
+        uid = 0
 
-    p = _pending.pop(uid, None)
-    if p and gid and p["gid"] != gid:
-        p = None
-    if not p:
-        return _render_result(False, "Сессия истекла",
-                              "Отправьте боту ссылку на сообщество ещё раз и повторите подключение.")
+    if not token or not uid:
+        logger.warning(f"Обмен кода club{gid} не удался: {res}")
+        return _result_page("Ошибка обмена кода на ключ. Напишите боту ещё раз.", False)
 
-    ok, msg, srv = await connect_community(p["gid"], p["gname"], uid, token)
+    _pending.pop(uid, None)
+    ok, msg, srv = await connect_community(gid, gname, uid, token)
     if ok:
         await vk_send(uid, msg, kb_server(srv))
-        return _render_result(True, "Готово!", "Ключ получен, Callback-сервер настроен.\nВернитесь в сообщения бота — там подтверждение и кнопки.")
-    _pending[uid] = p
+        return _result_page("Готово! Вернитесь в сообщения бота — там подтверждение.", True)
+
+    _pending[uid] = {"gid": gid, "gname": gname, "ts": time.time(),
+                     "code_verifier": p["code_verifier"]}
     await vk_send(uid, msg)
-    return _render_result(False, "Не удалось подключить", msg)
+    return _result_page(msg, False)
 
 
 # ---------- Обработка сообщений ----------
@@ -738,7 +762,7 @@ async def on_message(message: Message):
             f"👥 {members}\n\n"
             "Нажмите кнопку ниже и подтвердите доступ в окне ВКонтакте — "
             "я сам настрою сервер и включу все уведомления за 2 секунды 👇"
-        ), kb_connect(gid, gname))
+        ), kb_connect(uid, gid, gname))
         return
 
 
