@@ -26,6 +26,13 @@ async def init_db() -> None:
     await _conn.execute("PRAGMA journal_mode=WAL;")
     await _conn.execute("PRAGMA synchronous=NORMAL;")
 
+    logger.info(f"База данных: {DB_PATH}")
+    if DATA_DIR == ".":
+        logger.warning(
+            "Том /data не смонтирован — база лежит внутри контейнера и будет ПОТЕРЯНА при пересборке! "
+            "Смонтируйте постоянное хранилище на /data в настройках контейнера."
+        )
+
     # Подключённые сообщества участников
     await _conn.execute("""
         CREATE TABLE IF NOT EXISTS servers (
