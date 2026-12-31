@@ -13,6 +13,8 @@ from vkbottle_types.events import GroupEventType
 import database as db
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logging.getLogger("aiosqlite").setLevel(logging.WARNING)
+logging.getLogger("vkbottle").setLevel(logging.WARNING)
 logger = logging.getLogger("CallbackHubBot")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -24,7 +26,7 @@ SUPER_ADMINS = [524426501]
 # Поля фильтров, которые разрешено переключать с кнопок (защита от подмены payload)
 ALLOWED_FILTER_FIELDS = {"notify_likes", "notify_comments", "notify_messages", "notify_members", "notify_wall"}
 
-# TTL-кэш имён пользователей и групп
+# TTL-кэш имён пользователей и проверки членства в клубе
 NAME_CACHE_TTL = 86400  # сутки
 CLUB_MEMBER_TTL = 600   # 10 минут
 
@@ -36,6 +38,8 @@ if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN не задан — запустите контейнер с переменной окружения BOT_TOKEN")
 if not PUBLIC_URL:
     raise RuntimeError("PUBLIC_URL не задан — без него пользователи получат нерабочий адрес Callback API")
+
+bot = Bot(token=BOT_TOKEN)
 
 
 def new_random_id() -> int:
@@ -295,6 +299,13 @@ async def process_event(srv: dict, ev_type: str, obj: dict) -> None:
             await send_notification(notify_text, recipients)
 
 
+async def _safe_process_event(srv: dict, ev_type: str, obj: dict) -> None:
+    try:
+        await process_event(srv, ev_type, obj)
+    except Exception as e:
+        logger.exception(f"Ошибка обработки события {ev_type} для {srv['group_id']}: {e}")
+
+
 async def handle_vk_callback(request: web.Request) -> web.Response:
     try:
         data = await request.json()
@@ -311,6 +322,7 @@ async def handle_vk_callback(request: web.Request) -> web.Response:
 
     # Подтверждение сервера — всегда синхронно и первой проверкой
     if ev_type == "confirmation":
+        await db.mark_server_confirmed(group_id)
         return web.Response(text=srv["confirm_code"])
 
     if srv.get("secret_key") and data.get("secret") != srv["secret_key"]:
@@ -323,13 +335,6 @@ async def handle_vk_callback(request: web.Request) -> web.Response:
     # Вся обработка — в фоне, VK получает ответ мгновенно
     asyncio.create_task(_safe_process_event(srv, ev_type, obj))
     return web.Response(text="ok")
-
-
-async def _safe_process_event(srv: dict, ev_type: str, obj: dict) -> None:
-    try:
-        await process_event(srv, ev_type, obj)
-    except Exception as e:
-        logger.exception(f"Ошибка обработки события {ev_type} для {srv['group_id']}: {e}")
 
 
 # ==============================================================================
@@ -516,7 +521,7 @@ async def handle_callbacks(event: MessageEvent):
         return
 
     if cmd == "del_srv":
-        await db.delete_server(gid, uid)
+        await db.delete_server(gid, uid, force=(uid in SUPER_ADMINS))
         await bot.api.messages.send_message_event_answer(
             event_id=event.object.event_id,
             user_id=uid,
@@ -537,6 +542,16 @@ async def handle_callbacks(event: MessageEvent):
 # ==============================================================================
 # ОДНОВРЕМЕННЫЙ ЗАПУСК ВЕБ-СЕРВЕРА CALLBACK API И LONG POLL БОТА
 # ==============================================================================
+async def cleanup_loop():
+    """Раз в час удаляет записи журнала старше трёх дней."""
+    while True:
+        await asyncio.sleep(3600)
+        try:
+            await db.cleanup_old_events()
+        except Exception:
+            logger.exception("Ошибка чистки журнала событий")
+
+
 async def start_all():
     global club_group_id
     await db.init_db()
@@ -560,10 +575,13 @@ async def start_all():
     await site.start()
     logger.info(f"HTTP-сервер Callback API запущен на порту {PORT}")
 
+    asyncio.create_task(cleanup_loop())
+
     try:
         await bot.run_polling()
     finally:
         await runner.cleanup()
+        await db.close_db()
 
 
 if __name__ == "__main__":
