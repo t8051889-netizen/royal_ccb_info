@@ -1,589 +1,762 @@
+"""
+Callback Hub — личный радар активности сообществ ВКонтакте.
+
+Подключение «в 1 клик»: пользователь присылает ссылку на сообщество,
+жмёт кнопку, разрешает доступ в окне VK — бот сам создаёт Callback-сервер,
+включает события и забирает код подтверждения (Implicit Flow, ключ сообщества).
+"""
 import asyncio
+import datetime
 import json
 import logging
 import os
-import re
 import secrets
 import time
+import urllib.parse
+
+import aiohttp
 from aiohttp import web
-from vkbottle import Keyboard, KeyboardButtonColor, Callback
-from vkbottle.bot import Bot, Message, MessageEvent
-from vkbottle_types.events import GroupEventType
+
+from vkbottle.bot import Bot, Message
 
 import database as db
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logging.getLogger("aiosqlite").setLevel(logging.WARNING)
-logging.getLogger("vkbottle").setLevel(logging.WARNING)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)s:%(name)s:%(message)s",
+)
 logger = logging.getLogger("CallbackHubBot")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-CLUB_GROUP = os.getenv("CLUB_GROUP", "royaladv")
-PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
-PORT = int(os.getenv("PORT", "8000"))
-SUPER_ADMINS = [524426501]
+# ---------- Конфигурация ----------
 
-# Поля фильтров, которые разрешено переключать с кнопок (защита от подмены payload)
-ALLOWED_FILTER_FIELDS = {"notify_likes", "notify_comments", "notify_messages", "notify_members", "notify_wall"}
-
-# TTL-кэш имён пользователей и проверки членства в клубе
-NAME_CACHE_TTL = 86400  # сутки
-CLUB_MEMBER_TTL = 600   # 10 минут
-
-user_name_cache: dict[int, tuple[str, float]] = {}
-club_member_cache: dict[int, tuple[bool, float]] = {}
-club_group_id: int = 0
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+PORT = int(os.environ.get("PORT", "3000"))
+CLUB_GROUP = os.environ.get("CLUB_GROUP", "")
+VK_CLIENT_ID = int(os.environ.get("VK_CLIENT_ID", "0"))
+SUPER_ADMINS = [
+    int(x) for x in os.environ.get("SUPER_ADMINS", "").split(",") if x.strip().isdigit()
+]
 
 if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN не задан — добавьте переменную окружения BOT_TOKEN в настройках контейнера")
+    raise SystemExit("Не задана переменная окружения BOT_TOKEN")
 if not PUBLIC_URL:
-    raise RuntimeError("PUBLIC_URL не задан — добавьте переменную окружения PUBLIC_URL в настройках контейнера")
+    raise SystemExit("Не задана переменная окружения PUBLIC_URL")
+if not CLUB_GROUP:
+    raise SystemExit("Не задана переменная окружения CLUB_GROUP")
+if not VK_CLIENT_ID:
+    logger.warning("VK_CLIENT_ID не задан — кнопка «Подключить в 1 клик» работать не будет, только ручной /подключить")
 
 bot = Bot(token=BOT_TOKEN)
 
+CLUB_ID = 0
+CB_SERVER_TITLE = "Callback Hub Bot"
+VK_API = "https://api.vk.ru/method"
+PENDING_TTL = 600  # секунд на прохождение авторизации
 
-def new_random_id() -> int:
-    return secrets.randbits(31)
+_pending: dict = {}   # user_id -> {"gid": int, "gname": str, "ts": float}
+_name_cache: dict = {}
+
+
+def get_callback_endpoint() -> str:
+    return f"{PUBLIC_URL}/callback"
+
+
+# ---------- VK API ----------
+
+async def vk_raw(method: str, token: str, **params):
+    params.setdefault("v", "5.199")
+    params["access_token"] = token
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"{VK_API}/{method}", data=params,
+                                    timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                data = await resp.json(content_type=None)
+    except Exception as e:
+        logger.error(f"VK API {method}: {e}")
+        return None, {"error_code": -1, "error_msg": str(e)}
+    if "error" in data:
+        return None, data["error"]
+    return data.get("response"), None
+
+
+async def vk_send(peer_id: int, text: str, keyboard: str = None) -> None:
+    params = {
+        "peer_id": peer_id,
+        "message": text,
+        "random_id": secrets.randbelow(2 ** 31),
+        "dont_parse_links": 1,
+    }
+    if keyboard:
+        params["keyboard"] = keyboard
+    _, err = await vk_raw("messages.send", BOT_TOKEN, **params)
+    if err:
+        logger.warning(f"Не отправлено сообщение peer {peer_id}: {err.get('error_code')}")
+
+
+async def resolve_group_info(query: str):
+    """Ссылка/shortname/id -> (group_id, name) или None."""
+    q = query.strip().rstrip("/")
+    for prefix in ("https://vk.ru/", "https://vk.com/", "http://vk.ru/", "http://vk.com/",
+                   "vk.ru/", "vk.com/", "https://m.vk.ru/", "https://m.vk.com/"):
+        if q.lower().startswith(prefix.lower()):
+            q = q[len(prefix):]
+            break
+    q = q.split("?")[0].split("#")[0].strip("/")
+    if q.lower().startswith("club"):
+        q = q[4:]
+    if not q:
+        return None
+    resp, err = await vk_raw("groups.getById", BOT_TOKEN, group_id=q, fields="members_count")
+    if err or not resp or not (resp.get("groups") or []):
+        return None
+    g = resp["groups"][0]
+    return g["id"], g["name"]
+
+
+async def get_actor_name(actor_id: int) -> str:
+    if actor_id in _name_cache:
+        return _name_cache[actor_id]
+    try:
+        if actor_id > 0:
+            r, _ = await vk_raw("users.get", BOT_TOKEN, user_ids=actor_id)
+            name = f"{r[0]['first_name']} {r[0]['last_name']}" if r else "Неизвестный"
+        elif actor_id < 0:
+            r, _ = await vk_raw("groups.getById", BOT_TOKEN, group_id=-actor_id)
+            groups = (r or {}).get("groups") or []
+            name = groups[0]["name"] if groups else "Сообщество"
+        else:
+            name = "Неизвестный"
+    except Exception:
+        name = "Неизвестный"
+    if len(_name_cache) > 2000:
+        _name_cache.clear()
+    _name_cache[actor_id] = name
+    return name
 
 
 def actor_md(actor_id: int, name: str) -> str:
-    """Кликабельная ссылка на страницу: [id123|Имя] или [club123|Название]."""
-    safe = name.replace("[", "(").replace("]", ")").replace("|", "/")
+    """Кликабельная ссылка VK: [id123|Имя] / [club123|Название]."""
+    safe = str(name).replace("[", "(").replace("]", ")").replace("|", "/")
     if actor_id > 0:
         return f"[id{actor_id}|{safe}]"
     return f"[club{abs(actor_id)}|{safe}]"
 
 
-async def get_actor_name(actor_id: int) -> str:
-    if actor_id == 0:
-        return "Пользователь"
-    cached = user_name_cache.get(actor_id)
-    if cached and time.monotonic() - cached[1] < NAME_CACHE_TTL:
-        return cached[0]
-    try:
-        if actor_id > 0:
-            users = await bot.api.users.get(user_ids=[actor_id])
-            if users:
-                full = f"{users[0].first_name} {users[0].last_name}"
-                user_name_cache[actor_id] = (full, time.monotonic())
-                return full
-        else:
-            groups = await bot.api.groups.get_by_id(group_id=abs(actor_id))
-            if groups:
-                user_name_cache[actor_id] = (groups[0].name, time.monotonic())
-                return groups[0].name
-    except Exception:
-        pass
-    return f"id{actor_id}" if actor_id > 0 else f"club{abs(actor_id)}"
-
-
 async def get_actor_markdown(actor_id: int) -> str:
-    """Достаёт имя (с кэшем) и оборачивает в кликабельную ссылку VK."""
     return actor_md(actor_id, await get_actor_name(actor_id))
 
 
-async def is_club_member(user_id: int) -> bool:
-    if user_id in SUPER_ADMINS or club_group_id == 0:
-        return True
-    cached = club_member_cache.get(user_id)
-    if cached and time.monotonic() - cached[1] < CLUB_MEMBER_TTL:
-        return cached[0]
-    result = True
-    try:
-        res = await bot.api.groups.is_member(group_id=club_group_id, user_id=user_id)
-        result = bool(res)
-    except Exception as e:
-        logger.warning(f"Ошибка проверки подписки на клуб {club_group_id}: {e}")
-    club_member_cache[user_id] = (result, time.monotonic())
-    return result
+# ---------- Подключение сообщества (общий поток) ----------
 
+async def connect_community(gid: int, gname: str, owner_id: int, token: str):
+    """Создаёт Callback-сервер в VK и возвращает (ok, текст_ответа, srv)."""
+    # 1. Проверяем права ключа на это сообщество
+    resp, err = await vk_raw("groups.getCallbackServers", token, group_id=gid)
+    if err or resp is None:
+        ecode = (err or {}).get("error_code", 0)
+        if ecode == 15:
+            return False, (
+                "⛔ Ключ не подходит: у него нет права «Управление сообществом» для этого сообщества.\n"
+                "Создайте ключ: Управление → Дополнительно → Работа с API → Ключи доступа "
+                "и повторите попытку."
+            ), None
+        return False, f"❌ VK вернул ошибку {ecode} при проверке ключа. Попробуйте позже.", None
 
-async def resolve_group_info(raw_link: str) -> tuple[int, str] | None:
-    clean = raw_link.strip()
-    if clean.lstrip("-").isdigit():
-        gid = abs(int(clean))
-        groups = await bot.api.groups.get_by_id(group_id=gid)
-        if groups:
-            return groups[0].id, groups[0].name
-        return None
+    # 2. Наш сервер (если был) или новый
+    server_id = None
+    for s in resp:
+        if s.get("title") == CB_SERVER_TITLE:
+            server_id = s.get("server_id")
+            break
+    secret_key = secrets.token_hex(16)
+    if server_id:
+        _, e_err = await vk_raw("groups.editCallbackServer", token, group_id=gid,
+                                server_id=server_id, url=get_callback_endpoint(),
+                                title=CB_SERVER_TITLE, secret_key=secret_key)
+        if e_err:
+            return False, f"❌ Не удалось обновить Callback-сервер (ошибка {e_err.get('error_code')}).", None
+    else:
+        a_resp, a_err = await vk_raw("groups.addCallbackServer", token, group_id=gid,
+                                     url=get_callback_endpoint(), title=CB_SERVER_TITLE,
+                                     secret_key=secret_key)
+        if a_err:
+            return False, f"❌ Не удалось создать Callback-сервер (ошибка {a_err.get('error_code')}).", None
+        server_id = a_resp.get("server_id")
 
-    screen = re.sub(r"^https?://(?:m\.)?vk\.(?:com|ru)/", "", clean).split("?")[0].split("/")[0]
-    m = re.match(r"^(club|public|event)(\d+)$", screen)
-    if m:
-        groups = await bot.api.groups.get_by_id(group_id=int(m.group(2)))
-        if groups:
-            return groups[0].id, groups[0].name
-        return None
-
-    res = await bot.api.utils.resolve_screen_name(screen_name=screen)
-    # group — сообщество, page — публичная страница, event — встреча
-    if res and res.type.value in ("group", "page", "event"):
-        groups = await bot.api.groups.get_by_id(group_id=res.object_id)
-        if groups:
-            return groups[0].id, groups[0].name
-    return None
-
-
-def get_callback_endpoint() -> str:
-    if PUBLIC_URL:
-        return PUBLIC_URL if PUBLIC_URL.endswith("/callback") else f"{PUBLIC_URL}/callback"
-    return "https://ВАШ_ДОМЕН_BOTHOST/callback"  # сюда не дойдём: старт без PUBLIC_URL запрещён
-
-
-def build_server_keyboard(srv: dict) -> str:
-    gid = srv["group_id"]
-    kb = Keyboard(inline=True)
-    kb.add(
-        Callback(f"{'✅' if srv['notify_likes'] else '❌'} Лайки", payload={"cmd": "toggle", "gid": gid, "f": "notify_likes"}),
-        color=KeyboardButtonColor.PRIMARY if srv["notify_likes"] else KeyboardButtonColor.SECONDARY,
+    # 3. Включаем события (галочки «Типов событий» VK проставит сам)
+    _, s_err = await vk_raw(
+        "groups.setCallbackSettings", token, group_id=gid, server_id=server_id,
+        api_version="5.199",
+        message_new=1, message_event=1,
+        photo_comment_new=1, video_comment_new=1, market_comment_new=1,
+        wall_reply_new=1, wall_post_new=1,
+        like_add=1, like_remove=1,
+        group_join=1, group_leave=1,
+        message_allow=0, message_deny=0,
     )
-    kb.add(
-        Callback(f"{'✅' if srv['notify_comments'] else '❌'} Комменты", payload={"cmd": "toggle", "gid": gid, "f": "notify_comments"}),
-        color=KeyboardButtonColor.PRIMARY if srv["notify_comments"] else KeyboardButtonColor.SECONDARY,
+    if s_err:
+        logger.warning(f"setCallbackSettings club{gid}: ошибка {s_err.get('error_code')} "
+                       f"— галочки можно донастроить вручную")
+
+    # 4. Код подтверждения — забираем из VK сами
+    c_resp, c_err = await vk_raw("groups.getCallbackConfirmationCode", token, group_id=gid)
+    confirm_code = (c_resp or {}).get("code") if c_resp else None
+    if c_err or not confirm_code:
+        return False, (
+            "⚠️ Сервер создан, но код подтверждения получить не удалось. "
+            "Возьмите его в настройках сообщества (Callback API) и подключите вручную:\n"
+            "/подключить [ссылка] [код]"
+        ), None
+
+    await db.add_or_update_server(gid, owner_id, gname, confirm_code, secret_key,
+                                  community_token=token)
+    await db.set_server_api_id(gid, server_id)
+    await db.set_confirmed(gid, 1)
+    srv = await db.get_server(gid)
+    text = (
+        f"✅ Готово! Сообщество «{gname}» (club{gid}) подключено в 1 клик.\n\n"
+        f"🌐 Сервер: {get_callback_endpoint()}\n"
+        f"🔑 Код подтверждения получен автоматически.\n\n"
+        "Поставьте лайк любому посту сообщества — уведомление придёт сразу. "
+        "Кнопками ниже включайте/выключайте нужные оповещения."
     )
-    kb.row()
-    kb.add(
-        Callback(f"{'✅' if srv['notify_messages'] else '❌'} Сообщения", payload={"cmd": "toggle", "gid": gid, "f": "notify_messages"}),
-        color=KeyboardButtonColor.PRIMARY if srv["notify_messages"] else KeyboardButtonColor.SECONDARY,
-    )
-    kb.add(
-        Callback(f"{'✅' if srv['notify_members'] else '❌'} Подписчики", payload={"cmd": "toggle", "gid": gid, "f": "notify_members"}),
-        color=KeyboardButtonColor.PRIMARY if srv["notify_members"] else KeyboardButtonColor.SECONDARY,
-    )
-    kb.row()
-    kb.add(Callback("📊 Статистика за день", payload={"cmd": "stats", "gid": gid}), color=KeyboardButtonColor.POSITIVE)
-    kb.add(Callback("🗑 Отключить", payload={"cmd": "del_srv", "gid": gid}), color=KeyboardButtonColor.NEGATIVE)
-    return kb.get_json()
+    return True, text, srv
 
 
-def format_server_card(srv: dict) -> str:
-    return (
-        f"⚙️ Настройки сервера: {srv['group_name']} (club{srv['group_id']})\n"
-        f"🔑 Код подтверждения: {srv['confirm_code']}\n"
-        f"🌐 URL сервера: {get_callback_endpoint()}\n\n"
-        f"Нажмите на кнопки ниже, чтобы настроить фильтры уведомлений или посмотреть рейтинг активности за сегодня:"
-    )
-
-
-def build_stats_text(srv: dict, st: dict) -> str:
-    lines = [
-        f"📊 Статистика за сегодня ({st['date']}) — {srv['group_name']}:",
-        f"📥 Получено событий: {st['total']}",
-        f"🕒 Последнее событие: {st['last_time']}\n",
-    ]
-    cat_titles = {"comment": "💬 Комментарии:", "like": "❤️ Лайки:", "message": "✉️ Сообщения:"}
-    for cat, title in cat_titles.items():
-        rows = st["top"].get(cat, [])
-        lines.append(title)
-        if not rows:
-            lines.append("   пока нет")
-        else:
-            for idx, (act_id, cnt) in enumerate(rows, 1):
-                lines.append(f"   #{idx}: [id{act_id}|_] — {cnt} раз(а)")
-        lines.append("")
-    return "\n".join(lines).strip()
-
-
-async def stats_text_with_names(srv: dict) -> str:
-    st = await db.get_daily_stats(srv["group_id"])
-    text = build_stats_text(srv, st)
-    # подставляем имена вместо "_", чтобы не звать API для людей, которых нет в топе
-    for act_id, _cnt in [row for cat in st["top"].values() for row in cat]:
-        nm = await get_actor_name(act_id)
-        text = text.replace(f"[id{act_id}|_]", f"[id{act_id}|{nm}]", 1)
-    return text
-
-
-async def send_notification(text: str, peer_ids: list[int]) -> None:
-    for r_peer in peer_ids:
-        try:
-            await bot.api.messages.send(
-                peer_id=r_peer,
-                message=text[:4000],
-                random_id=new_random_id(),
-                dont_parse_links=1,
-            )
-        except Exception as send_err:
-            logger.warning(f"Не удалось отправить уведомление получателю {r_peer}: {send_err}")
-
-
-# ==============================================================================
-# ОБРАБОТКА СОБЫТИЙ CALLBACK API (фоново, чтобы VK не дожидался ответа)
-# ==============================================================================
-async def process_event(srv: dict, ev_type: str, obj: dict) -> None:
-    group_id = srv["group_id"]
-    g_name = srv["group_name"]
-    notify_text = None
-
-    # Лайки (поставил / убрал)
-    if ev_type in ("like_add", "like_remove"):
-        liker_id = int(obj.get("liker_id", 0))
-        o_type = obj.get("object_type", "post")
-        o_owner = int(obj.get("object_owner_id", -group_id))
-        o_id = int(obj.get("object_id", 0))
-        item_url = f"https://vk.com/{o_type}{o_owner}_{o_id}" if o_type in ("clip", "video", "photo", "market") \
-            else f"https://vk.com/wall{o_owner}_{o_id}"
-        type_labels = {
-            "post": "запись", "clip": "клип", "video": "видео",
-            "photo": "фотографию", "comment": "комментарий", "market": "товар",
-        }
-        label = type_labels.get(o_type, "объект")
-
-        if ev_type == "like_add":
-            await db.record_daily_event(group_id, liker_id, "like")
-            if srv["notify_likes"]:
-                actor = await get_actor_markdown(liker_id)
-                notify_text = f"❤️ {g_name}: {actor} поставил(а) лайк на {label} {item_url}"
-        elif srv["notify_likes"]:
-            actor = await get_actor_markdown(liker_id)
-            notify_text = f"🤍 {g_name}: {actor} убрал(а) лайк на {label} {item_url}"
-
-    # Комментарии (стена, видео/клипы, фото, товары)
-    elif ev_type in ("wall_reply_new", "video_comment_new", "photo_comment_new", "market_comment_new"):
-        from_id = int(obj.get("from_id", 0))
-        if from_id != -group_id:
-            await db.record_daily_event(group_id, from_id, "comment")
-            if srv["notify_comments"]:
-                actor = await get_actor_markdown(from_id)
-                c_id = int(obj.get("id", 0))
-                c_text = (obj.get("text") or "").strip()
-                if ev_type == "wall_reply_new":
-                    p_id = int(obj.get("post_id", 0))
-                    link = f"vk.com/wall-{group_id}_{p_id}?reply={c_id}"
-                    notify_text = f"💬 {g_name}: {actor} оставил(а) комментарий под записью.\n{link}"
-                elif ev_type == "video_comment_new":
-                    v_id = int(obj.get("video_id", 0))
-                    link = f"vk.com/video-{group_id}_{v_id}?reply={c_id}"
-                    notify_text = f"📹 {g_name}: {actor} оставил(а) комментарий под видео.\n{link}"
-                elif ev_type == "photo_comment_new":
-                    ph_id = int(obj.get("photo_id", 0))
-                    link = f"vk.com/photo-{group_id}_{ph_id}?reply={c_id}"
-                    notify_text = f"🖼 {g_name}: {actor} оставил(а) комментарий под фото.\n{link}"
-                else:
-                    m_id = int(obj.get("item_id", 0))
-                    link = f"vk.com/market-{group_id}_{m_id}?reply={c_id}"
-                    notify_text = f"🛍 {g_name}: {actor} оставил(а) комментарий к товару.\n{link}"
-                if c_text:
-                    notify_text += f"\n{c_text[:500]}"
-
-    # Входящие сообщения в сообщество
-    elif ev_type == "message_new":
-        msg_obj = obj.get("message") or obj
-        from_id = int(msg_obj.get("from_id", 0))
-        peer_id = int(msg_obj.get("peer_id", from_id))
-        if from_id > 0:
-            await db.record_daily_event(group_id, from_id, "message")
-            if srv["notify_messages"]:
-                actor = await get_actor_markdown(from_id)
-                cmid = msg_obj.get("conversation_message_id") or msg_obj.get("id") or ""
-                m_text = (msg_obj.get("text") or "").strip()
-                att_names = []
-                att_map = {"sticker": "Стикер", "story": "История", "photo": "Фото",
-                           "video": "Видео", "audio_message": "Голосовое", "wall": "Запись"}
-                for a in (msg_obj.get("attachments") or []):
-                    t_a = a.get("type", "")
-                    if t_a in att_map and att_map[t_a] not in att_names:
-                        att_names.append(att_map[t_a])
-                att_suffix = f" [{' и '.join(att_names)}]" if att_names else ""
-                gim_link = f"https://vk.com/gim{group_id}?msgid={cmid}&sel={peer_id}"
-                notify_text = f"✉️ {g_name}: {actor} написал(а) сообщение.\n{gim_link}\n{m_text}{att_suffix}".strip()
-
-    # Вступление и выход участников
-    elif ev_type in ("group_join", "group_leave"):
-        u_id = int(obj.get("user_id", 0))
-        if srv["notify_members"] and u_id > 0:
-            actor = await get_actor_markdown(u_id)
-            if ev_type == "group_join":
-                notify_text = f"💚 {g_name}: {actor} вступил(а) в группу."
-            else:
-                notify_text = f"💔 {g_name}: {actor} вышел(ла) из группы."
-
-    # Предложенные записи
-    elif ev_type == "wall_post_new" and obj.get("post_type") == "suggest":
-        from_id = int(obj.get("from_id", 0))
-        p_id = int(obj.get("id", 0))
-        if srv["notify_wall"]:
-            actor = await get_actor_markdown(from_id)
-            notify_text = f"📝 {g_name}: {actor} предложил(а) запись: https://vk.com/wall-{group_id}_{p_id}"
-
-    if notify_text:
-        recipients = await db.get_recipients(group_id)
-        if recipients:
-            await send_notification(notify_text, recipients)
-
-
-async def _safe_process_event(srv: dict, ev_type: str, obj: dict) -> None:
-    try:
-        await process_event(srv, ev_type, obj)
-    except Exception as e:
-        logger.exception(f"Ошибка обработки события {ev_type} для {srv['group_id']}: {e}")
-
+# ---------- Вебхук Callback API ----------
 
 async def handle_vk_callback(request: web.Request) -> web.Response:
     try:
         data = await request.json()
     except Exception:
-        return web.Response(text="bad json", status=400)
-
+        return web.Response(text="ok")
     ev_type = data.get("type")
-    group_id = abs(int(data.get("group_id", 0)))
+    group_id = data.get("group_id")
     obj = data.get("object") or {}
-
     logger.info(f"Callback: type={ev_type}, group={group_id}")
 
-    srv = await db.get_server(group_id)
+    if ev_type == "confirmation":
+        srv = await db.get_server(group_id or 0)
+        if srv and srv.get("confirm_code"):
+            await db.set_confirmed(group_id, 1)
+            return web.Response(text=srv["confirm_code"])
+        return web.Response(text="ok")
+
+    srv = await db.get_server(group_id or 0)
     if not srv:
         return web.Response(text="ok")
-
-    # Подтверждение сервера — всегда синхронно и первой проверкой
-    if ev_type == "confirmation":
-        await db.mark_server_confirmed(group_id)
-        return web.Response(text=srv["confirm_code"])
-
     if srv.get("secret_key") and data.get("secret") != srv["secret_key"]:
-        return web.Response(text="invalid secret", status=403)
-
-    # Владелец сервера должен состоять в основном клубе
-    if not await is_club_member(srv["owner_id"]):
+        logger.warning(f"Callback club{group_id}: неверный secret — событие проигнорировано")
         return web.Response(text="ok")
 
-    # Вся обработка — в фоне, VK получает ответ мгновенно
-    asyncio.create_task(_safe_process_event(srv, ev_type, obj))
+    asyncio.create_task(_safe_process_event(group_id, ev_type, obj))
     return web.Response(text="ok")
 
 
-# ==============================================================================
-# КОМАНДЫ И КНОПКИ УПРАВЛЕНИЯ ДЛЯ УЧАСТНИКОВ КЛУБА
-# ==============================================================================
+async def _safe_process_event(group_id: int, ev_type: str, obj: dict) -> None:
+    try:
+        await _process_event(group_id, ev_type, obj)
+    except Exception:
+        logger.exception(f"Ошибка обработки события {ev_type} для club{group_id}")
+
+
+def _build_item_url(ev_type: str, obj: dict) -> str:
+    try:
+        if ev_type in ("like_add", "like_remove"):
+            owner = obj.get("owner_id")
+            item = obj.get("item_id")
+            t = obj.get("object_type", "post")
+            base = {"post": "wall", "photo": "photo", "video": "video", "market": "market"}.get(t, "wall")
+            return f"https://vk.ru/{base}{owner}_{item}"
+        if ev_type == "wall_reply_new":
+            return f"https://vk.ru/wall{obj.get('owner_id')}_{obj.get('post_id')}"
+        if ev_type == "photo_comment_new":
+            return f"https://vk.ru/photo{obj.get('photo_owner_id', obj.get('owner_id'))}_{obj.get('photo_id')}"
+        if ev_type == "video_comment_new":
+            return f"https://vk.ru/video{obj.get('video_owner_id', obj.get('owner_id'))}_{obj.get('video_id')}"
+        if ev_type == "market_comment_new":
+            return f"https://vk.ru/market{obj.get('market_owner_id', obj.get('owner_id'))}_{obj.get('item_id')}"
+        if ev_type == "wall_post_new":
+            return f"https://vk.ru/wall{obj.get('owner_id', obj.get('from_id'))}_{obj.get('id')}"
+    except Exception:
+        pass
+    return ""
+
+
+async def _process_event(group_id: int, ev_type: str, obj: dict) -> None:
+    srv = await db.get_server(group_id)
+    if not srv or not srv.get("confirmed", 0):
+        return
+    gname = srv.get("name") or f"club{group_id}"
+    notify_peer = srv.get("notify_peer") or srv["owner_id"]
+    actor_id = 0
+    item_url = _build_item_url(ev_type, obj)
+    notify_text = None
+    journal_text = ""
+
+    if ev_type in ("like_add", "like_remove"):
+        actor_id = obj.get("liker_id", 0)
+        label = {"post": "пост", "comment": "комментарий", "photo": "фото",
+                 "video": "видео", "market": "товар"}.get(obj.get("object_type", "post"),
+                                                           obj.get("object_type", "пост"))
+        if actor_id > 0:
+            actor = await get_actor_markdown(actor_id)
+            if ev_type == "like_add":
+                journal_text = f"лайк на {label}"
+                if srv["notify_likes"]:
+                    notify_text = f"❤️ {gname}: {actor} поставил(а) лайк на {label} {item_url}".strip()
+            else:
+                journal_text = f"лайк снят с {label}"
+                if srv["notify_likes"]:
+                    notify_text = f"🤍 {gname}: {actor} убрал(а) лайк с {label} {item_url}".strip()
+
+    elif ev_type.endswith("_comment_new"):
+        actor_id = obj.get("from_id", 0)
+        ctext = (obj.get("text") or "").strip()
+        journal_text = f"комментарий: {ctext[:60]}"
+        if srv["notify_comments"] and actor_id > 0:
+            actor = await get_actor_markdown(actor_id)
+            notify_text = f"💬 {gname}: {actor} оставил(а) комментарий: «{ctext[:100]}» {item_url}".strip()
+
+    elif ev_type == "message_new":
+        msg = obj.get("message") or obj
+        actor_id = msg.get("from_id", 0)
+        mtext = (msg.get("text") or "").strip()
+        journal_text = f"сообщение: {mtext[:60]}"
+        if srv["notify_messages"] and actor_id > 0:
+            actor = await get_actor_markdown(actor_id)
+            notify_text = f"✉️ {gname}: {actor} написал(а): «{mtext[:100]}»"
+
+    elif ev_type in ("group_join", "group_leave"):
+        actor_id = obj.get("user_id", 0)
+        journal_text = "подписка" if ev_type == "group_join" else "отписка"
+        if srv["notify_members"] and actor_id > 0:
+            actor = await get_actor_markdown(actor_id)
+            if ev_type == "group_join":
+                notify_text = f"🎉 {gname}: {actor} вступил(а) в сообщество!"
+            else:
+                notify_text = f"👋 {gname}: {actor} отписался(ась)"
+
+    elif ev_type == "wall_post_new":
+        actor_id = obj.get("from_id", 0)
+        ptext = (obj.get("text") or "").strip()
+        journal_text = f"запись: {ptext[:60]}"
+        if srv["notify_wall"] and actor_id > 0:
+            actor = await get_actor_markdown(actor_id)
+            notify_text = f"📝 {gname}: {actor} добавил(а) запись: «{ptext[:100]}» {item_url}".strip()
+
+    await db.add_event(group_id, ev_type, actor_id, journal_text, item_url)
+
+    if notify_text:
+        await vk_send(notify_peer, notify_text)
+
+
+# ---------- Статистика ----------
+
+async def build_stats_text(srv: dict) -> str:
+    rows = await db.get_today_events(srv["group_id"])
+    today = datetime.date.today().strftime("%d.%m.%Y")
+    lines = [f"📊 Статистика за сегодня ({today}) — {srv.get('name') or 'club' + str(srv['group_id'])}:",
+             f"📥 Получено событий: {len(rows)}"]
+    if rows:
+        last = rows[-1]
+        last_actor = await get_actor_markdown(last["actor_id"]) if last["actor_id"] else "—"
+        lines.append(f"🕒 Последнее событие: {last['type']} от {last_actor}")
+    else:
+        lines.append("🕒 Последнее событие: —")
+
+    buckets = {"comments": [], "likes": [], "messages": [], "members": []}
+    for r in rows:
+        t = r["type"]
+        if "comment" in t:
+            buckets["comments"].append(r)
+        elif "like" in t:
+            buckets["likes"].append(r)
+        elif t == "message_new":
+            buckets["messages"].append(r)
+        elif t in ("group_join", "group_leave"):
+            buckets["members"].append(r)
+
+    sections = [("💬 Комментарии:", buckets["comments"]),
+                ("❤️ Лайки:", buckets["likes"]),
+                ("✉️ Сообщения:", buckets["messages"]),
+                ("👥 Подписки/отписки:", buckets["members"])]
+    for title, items in sections:
+        lines.append("")
+        lines.append(title)
+        if not items:
+            lines.append("   пока нет")
+        else:
+            for it in items[-5:]:
+                actor = await get_actor_markdown(it["actor_id"]) if it["actor_id"] else "—"
+                extra = f" — {it['text']}" if it["text"] else ""
+                lines.append(f"   {actor}{extra}")
+    return "\n".join(lines)
+
+
+# ---------- Клавиатуры ----------
+
+def _cb(label: str, cmd: str, color: str, gid: int = 0) -> dict:
+    payload = {"cmd": cmd}
+    if gid:
+        payload["gid"] = gid
+    return {
+        "action": {"type": "callback", "label": label,
+                   "payload": json.dumps(payload, ensure_ascii=False)},
+        "color": color,
+    }
+
+
+def kb_main() -> str:
+    return json.dumps({"one_time": False, "buttons": [
+        [_cb("🔗 Подключить сообщество", "connect", "primary")],
+        [_cb("⚙️ Мои группы", "my", "secondary")],
+        [_cb("📊 Статистика за день", "stats_all", "secondary")],
+    ]}, ensure_ascii=False)
+
+
+def kb_connect(gid: int, gname: str) -> str:
+    buttons = []
+    if VK_CLIENT_ID:
+        params = {
+            "client_id": VK_CLIENT_ID,
+            "display": "page",
+            "redirect_uri": f"{PUBLIC_URL}/oauth",
+            "scope": "manage",
+            "response_type": "token",
+            "v": "5.199",
+            "group_ids": gid,
+        }
+        oauth_url = "https://oauth.vk.ru/authorize?" + urllib.parse.urlencode(params)
+        buttons.append([{
+            "action": {"type": "open_link", "label": "✅ Подключить в 1 клик", "link": oauth_url},
+            "color": "primary",
+        }])
+    buttons.append([_cb(f"⚙️ {gname[:30]} (club{gid})", "noop", "secondary", gid)])
+    return json.dumps({"one_time": True, "buttons": buttons}, ensure_ascii=False)
+
+
+def kb_server(srv: dict) -> str:
+    gid = srv["group_id"]
+
+    def flag(flag_value: int, label: str, cmd: str) -> dict:
+        return _cb((f"✅ {label}" if flag_value else f"❌ {label}"), cmd,
+                   "positive" if flag_value else "secondary", gid)
+
+    return json.dumps({"one_time": False, "buttons": [
+        [_cb("📊 Статистика за день", "stats", "secondary", gid)],
+        [flag(srv["notify_likes"], "Лайки", "t_likes"),
+         flag(srv["notify_comments"], "Комменты", "t_comments")],
+        [flag(srv["notify_messages"], "Сообщения", "t_messages"),
+         flag(srv["notify_members"], "Подписчики", "t_members")],
+        [_cb("🗑 Отключить", "off", "negative", gid)],
+    ]}, ensure_ascii=False)
+
+
+# ---------- Страница OAuth ----------
+
+OAUTH_PAGE = """<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Подключение сообщества</title>
+<style>
+body{font-family:-apple-system,Arial,sans-serif;background:#f2f3f5;display:flex;
+justify-content:center;align-items:center;min-height:100vh;margin:0}
+.card{background:#fff;border-radius:12px;padding:28px;max-width:420px;text-align:center;
+box-shadow:0 2px 12px rgba(0,0,0,.08)}
+.ok{color:#4bb34b;font-size:20px;font-weight:600}
+.err{color:#e64646;font-size:16px}
+</style></head><body><div class="card" id="st">Передаём ключ боту…</div>
+<script>
+(function(){
+  var h = new URLSearchParams(location.hash.slice(1));
+  var token = h.get('access_token');
+  var uid = h.get('user_id');
+  var box = document.getElementById('st');
+  if(!token || !uid){ box.textContent = 'Не удалось получить ключ доступа. Закройте страницу и повторите подключение.'; box.className='card err'; return; }
+  fetch('/oauth_submit', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({token: token, user_id: parseInt(uid, 10)})
+  }).then(function(r){ return r.json(); }).then(function(d){
+    if(d.ok){ box.textContent = 'Готово! Вернитесь в сообщения бота — там подтверждение.'; box.className='card ok'; }
+    else { box.textContent = d.error || 'Ошибка подключения. Напишите боту ещё раз.'; box.className='card err'; }
+  }).catch(function(){ box.textContent = 'Сеть недоступна. Напишите боту ещё раз.'; box.className='card err'; });
+})();
+</script></body></html>"""
+
+
+async def oauth_page(request: web.Request) -> web.Response:
+    return web.Response(text=OAUTH_PAGE, content_type="text/html")
+
+
+async def oauth_submit(request: web.Request) -> web.Response:
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Некорректный запрос"})
+    token = (data.get("token") or "").strip()
+    try:
+        uid = int(data.get("user_id") or 0)
+    except (TypeError, ValueError):
+        uid = 0
+    p = _pending.pop(uid, None)
+    if not token or not p or time.time() - p["ts"] > PENDING_TTL:
+        return web.json_response({"ok": False,
+                                  "error": "Сессия истекла — отправьте боту ссылку на сообщество ещё раз."})
+    gid, gname = p["gid"], p["gname"]
+    ok, msg, srv = await connect_community(gid, gname, uid, token)
+    if ok:
+        await vk_send(uid, msg, kb_server(srv))
+    else:
+        _pending[uid] = {"gid": gid, "gname": gname, "ts": time.time()}
+        await vk_send(uid, msg)
+    return web.json_response({"ok": ok, "error": None if ok else msg})
+
+
+# ---------- Обработка сообщений ----------
+
+WELCOME = (
+    "Привет! На связи твой личный радар активности 🔔\n\n"
+    "Я слежу за всем, что происходит в сообществе, и мгновенно присылаю уведомления "
+    "о новых подписчиках, лайках, комментариях и сообщениях.\n\n"
+    "Нажми «🔗 Подключить сообщество» или «⚙️ Мои группы» на клавиатуре ниже, "
+    "чтобы добавить группу и выбрать, какие оповещения ты хочешь получать! 👇"
+)
+
+GATE = (
+    "⛔ Доступ к Callback API боту открыт только для участников нашего сообщества!\n"
+    "Вступите в группу {club_link} и напишите /start снова. ❤️"
+)
+
+HELP_CONNECT = (
+    "🔌 Подключение Callback API.\n\n"
+    "1️⃣ Отправьте мне ссылку на ваше сообщество (например https://vk.ru/ваша_группа) — "
+    "я выдам кнопку «Подключить в 1 клик».\n\n"
+    "Или подключите вручную:\n"
+    "1. В сообществе: Управление → Дополнительно → Работа с API → Ключи доступа.\n"
+    "2. Создайте ключ с правами «Управление сообществом» и «Сообщения сообщества».\n"
+    "3. Отправьте: /подключить [ссылка] [ключ vk1...]\n\n"
+    "Остальное я сделаю сам: создам сервер, включу события и заберу код подтверждения."
+)
+
+
+async def is_club_member(uid: int) -> bool:
+    r, e = await vk_raw("groups.isMember", BOT_TOKEN, group_id=CLUB_ID, user_id=uid)
+    if e or r is None:
+        return False
+    return bool(r.get("member") if isinstance(r, dict) else r)
+
+
 @bot.on.message()
-async def handle_bot_messages(message: Message):
-    uid = message.from_id
-    if uid < 0:
-        return
-
+async def on_message(message: Message):
     text = (message.text or "").strip()
+    uid = message.from_id
+    peer = message.peer_id
     lower = text.lower()
-    is_private = message.peer_id == uid
 
-    # Привязка группового чата к серверу (команда /сюда [ID_группы])
-    if not is_private and lower.startswith("/сюда "):
-        parts = text.split()
-        if len(parts) >= 2 and parts[1].lstrip("-").isdigit():
-            gid = abs(int(parts[1]))
-            srv = await db.get_server(gid)
-            if srv and srv["owner_id"] == uid:
-                await db.add_recipient(gid, message.peer_id)
-                await message.answer(
-                    f"✅ Этот чат подключён как получатель уведомлений для сообщества «{srv['group_name']}»!"
-                )
+    if not text:
         return
 
-    if not is_private:
+    if lower in ("/start", "start", "начать"):
+        if not await is_club_member(uid):
+            await vk_send(peer, GATE.format(club_link=f"https://vk.ru/{CLUB_GROUP}"))
+            return
+        await vk_send(peer, WELCOME, kb_main())
         return
 
-    if not await is_club_member(uid):
-        await message.answer(
-            f"⛔ Доступ к Callback API боту открыт только для участников нашего сообщества!\n"
-            f"Вступите в группу https://vk.ru/{CLUB_GROUP} и напишите /start снова. ❤️",
-            dont_parse_links=1,
-        )
+    if lower in ("/помощь", "/help", "помощь"):
+        await vk_send(peer, HELP_CONNECT, kb_main())
         return
 
-    if lower in ("/start", "начать", "/help", "/команды", "команды"):
-        await message.answer(
-            "🔔 Добро пожаловать в Callback API Бот клуба!\n\n"
-            "Я буду мгновенно присылать вам уведомления о лайках, комментариях, сообщениях, "
-            "новых подписчиках и предложенных постах в ваших сообществах.\n\n"
-            "📌 Как подключить своё сообщество (за 1 минуту):\n"
-            "1. Откройте в своей группе: Управление → Работа с API → Callback API.\n"
-            "2. Скопируйте «Строку, которую должен вернуть сервер» (например, 707342c4).\n"
-            "3. Отправьте мне команду:\n"
-            "   /подключить [ссылка_на_группу] [строка_подтверждения]\n"
-            "   (пример: /подключить https://vk.com/my_club 707342c4)\n"
-            "4. Вставьте выданный мной адрес сервера в поле URL в настройках ВК и нажмите «Подтвердить».\n"
-            "5. Во вкладке «Типы событий» отметьте галочками нужные уведомления.\n\n"
-            "🛠 Доступные команды:\n"
-            "• /подключить [ссылка] [код] — подключить сообщество\n"
-            "• /мои_группы — управление фильтрами и статистика за день\n"
-            "• /стата — быстрая статистика активности за сегодня по вашим группам\n"
-            "• /сюда [ID_группы] — написать в беседе, чтобы дублировать уведомления туда",
-            dont_parse_links=1,
-        )
-        return
-
-    if lower.startswith("/подключить "):
+    if lower.startswith("/подключить"):
         parts = text.split()
         if len(parts) < 3:
-            await message.answer(
-                "❌ Укажите ссылку на вашу группу и строку подтверждения:\n"
-                "/подключить https://vk.com/my_club код_подтверждения",
-                dont_parse_links=1,
-            )
+            await vk_send(peer, HELP_CONNECT)
             return
-
         group_info = await resolve_group_info(parts[1])
         if not group_info:
-            await message.answer("❌ Не удалось распознать сообщество ВК. Проверьте ссылку.")
+            await vk_send(peer, "❌ Не удалось распознать сообщество ВК. Проверьте ссылку.")
             return
-
         gid, gname = group_info
-        confirm_code = parts[2].strip()
-        secret_key = parts[3].strip() if len(parts) >= 4 else ""
+        arg = parts[2].strip()
 
         existing = await db.get_server(gid)
-        # Перехват разрешён, только если группу подключили, но она ни разу не подтвердилась в VK
         if existing and existing["owner_id"] != uid and uid not in SUPER_ADMINS:
-            if existing.get("confirmed", 1):
-                await message.answer("⚠️ Это сообщество уже подключено другим участником.")
+            await vk_send(peer, "⚠️ Это сообщество уже подключено другим участником.")
+            return
+
+        if arg.lower().startswith("vk1"):
+            ok, msg, srv = await connect_community(gid, gname, uid, arg)
+            await vk_send(peer, msg, kb_server(srv) if ok else None)
+        else:
+            # Ручной путь: короткий код подтверждения
+            secret_key = secrets.token_hex(16)
+            await db.add_or_update_server(gid, uid, gname, arg, secret_key)
+            await db.set_confirmed(gid, 0)
+            srv = await db.get_server(gid)
+            await vk_send(peer, (
+                f"✅ Сообщество «{gname}» (club{gid}) добавлено.\n"
+                f"Теперь в настройках сообщества: Работа с API → Callback API → вставьте адрес\n"
+                f"{get_callback_endpoint()}\nи нажмите «Подтвердить»."
+            ), kb_server(srv))
+        return
+
+    if lower == "/сюда":
+        if uid not in SUPER_ADMINS:
+            await vk_send(peer, "⛔ Команда доступна только супер-админам.")
+            return
+        await db.set_notify_peer_for_owner(uid, peer)
+        await vk_send(peer, "✅ Уведомления ваших сообществ теперь приходят в этот чат.")
+        return
+
+    if lower in ("/стата", "/stats"):
+        servers = await db.get_servers_by_owner(uid)
+        if not servers:
+            await vk_send(peer, "У вас пока нет подключённых сообществ.", kb_main())
+            return
+        for srv in servers:
+            await vk_send(peer, await build_stats_text(srv))
+        return
+
+    # Ссылка на сообщество -> кнопка «Подключить в 1 клик»
+    if ("vk.com/" in lower or "vk.ru/" in lower) and not lower.startswith("/"):
+        group_info = await resolve_group_info(text)
+        if not group_info:
+            await vk_send(peer, "❌ Не удалось распознать сообщество ВК. Проверьте ссылку.")
+            return
+        gid, gname = group_info
+        existing = await db.get_server(gid)
+        if existing and existing["owner_id"] != uid and uid not in SUPER_ADMINS:
+            await vk_send(peer, "⚠️ Это сообщество уже подключено другим участником.")
+            return
+        _pending[uid] = {"gid": gid, "gname": gname, "ts": time.time()}
+        members = "неизвестно"
+        r, _ = await vk_raw("groups.getById", BOT_TOKEN, group_id=gid, fields="members_count")
+        try:
+            members = f"{r['groups'][0]['members_count']} подписчиков"
+        except Exception:
+            pass
+        await vk_send(peer, (
+            f"🔗 Сообщество найдено: «{gname}» (club{gid})\n\n"
+            "Нажмите кнопку ниже и подтвердите доступ в окне ВКонтакте — "
+            "я сам настрою сервер и включу все уведомления за 2 секунды 👇"
+        ), kb_connect(gid, gname))
+        return
+
+
+# ---------- Callback-кнопки ----------
+
+@bot.on.message_event()
+async def on_callback(event):
+    try:
+        payload = event.payload
+        if isinstance(payload, str):
+            payload = json.loads(payload or "{}")
+        cmd = payload.get("cmd", "")
+        gid = int(payload.get("gid") or 0)
+        uid = event.user_id
+        peer = event.peer_id
+
+        if cmd == "noop":
+            return
+
+        if cmd == "connect":
+            await vk_send(peer, HELP_CONNECT)
+            return
+
+        if cmd == "my":
+            servers = await db.get_servers_by_owner(uid)
+            if not servers:
+                await vk_send(peer, "У вас пока нет подключённых сообществ.", kb_main())
+                return
+            for srv in servers:
+                await vk_send(peer, f"⚙️ Сообщество: {srv['name']} (club{srv['group_id']})\n"
+                                    f"🌐 Сервер: {get_callback_endpoint()}", kb_server(srv))
+            return
+
+        if cmd == "stats_all":
+            servers = await db.get_servers_by_owner(uid)
+            if not servers:
+                await vk_send(peer, "У вас пока нет подключённых сообществ.", kb_main())
+                return
+            for srv in servers:
+                await vk_send(peer, await build_stats_text(srv))
+            return
+
+        if cmd in ("t_likes", "t_comments", "t_messages", "t_members", "stats", "off") and gid:
+            srv = await db.get_server(gid)
+            if not srv:
+                await vk_send(peer, "❌ Сообщество не найдено. Возможно, оно было отключено.")
+                return
+            if srv["owner_id"] != uid and uid not in SUPER_ADMINS:
+                await vk_send(peer, "⚠️ Управлять этим сообществом может только его владелец.")
                 return
 
-        await db.add_or_update_server(gid, uid, gname, confirm_code, secret_key)
-        srv = await db.get_server(gid)
-        await message.answer(
-            f"✅ Сообщество «{gname}» (club{gid}) сохранено!\n\n"
-            f"1️⃣ Скопируйте этот адрес и вставьте в поле Адрес (URL) в настройках Callback API вашей группы:\n"
-            f"{get_callback_endpoint()}\n\n"
-            f"2️⃣ Нажмите кнопку «Подтвердить» в настройках ВК, а затем отметьте нужные галочки во вкладке «Типы событий».",
-            keyboard=build_server_keyboard(srv),
-            dont_parse_links=1,
-        )
-        return
+            if cmd == "stats":
+                await vk_send(peer, await build_stats_text(srv))
+                return
 
-    if lower in ("/мои_группы", "/группы", "мои группы"):
-        servers = await db.get_user_servers(uid)
-        if not servers:
-            await message.answer("У вас пока нет подключённых сообществ. Используйте /подключить [ссылка] [код].")
+            if cmd == "off":
+                if srv.get("community_token") and srv.get("api_server_id"):
+                    _, d_err = await vk_raw("groups.deleteCallbackServer", srv["community_token"],
+                                            group_id=gid, server_id=srv["api_server_id"])
+                    if d_err:
+                        logger.warning(f"deleteCallbackServer club{gid}: {d_err.get('error_code')}")
+                await db.delete_server(gid, uid, force=(uid in SUPER_ADMINS))
+                await vk_send(peer, f"🗑 Сообщество «{srv['name']}» отключено, Callback-сервер удалён из VK.")
+                return
+
+            field = {"t_likes": "notify_likes", "t_comments": "notify_comments",
+                     "t_messages": "notify_messages", "t_members": "notify_members"}[cmd]
+            new_val = 0 if srv[field] else 1
+            await db.set_notify_flag(gid, field, new_val)
+            srv = await db.get_server(gid)
+            await vk_send(peer, f"⚙️ {srv['name']}: оповещение {'включено ✅' if new_val else 'выключено ❌'}",
+                          kb_server(srv))
             return
-        for srv in servers:
-            await message.answer(format_server_card(srv), keyboard=build_server_keyboard(srv), dont_parse_links=1)
-        return
 
-    if lower in ("/стата", "/статистика", "статистика"):
-        servers = await db.get_user_servers(uid)
-        if not servers:
-            await message.answer("У вас пока нет подключённых сообществ.")
-            return
-        for srv in servers:
-            await message.answer(await stats_text_with_names(srv), dont_parse_links=1)
-        return
-
-
-@bot.on.raw_event(GroupEventType.MESSAGE_EVENT, dataclass=MessageEvent)
-async def handle_callbacks(event: MessageEvent):
-    payload = event.object.payload or {}
-    if isinstance(payload, str):
         try:
-            payload = json.loads(payload)
-        except json.JSONDecodeError:
-            return
-    if not isinstance(payload, dict):
-        return
-
-    cmd = payload.get("cmd")
-    uid = event.object.user_id
-    gid = int(payload.get("gid", 0))
-    srv = await db.get_server(gid)
-
-    if not srv or (srv["owner_id"] != uid and uid not in SUPER_ADMINS):
-        await bot.api.messages.send_message_event_answer(
-            event_id=event.object.event_id,
-            user_id=uid,
-            peer_id=event.object.peer_id,
-            event_data=json.dumps({"type": "show_snackbar", "text": "⛔ Нет доступа к этому серверу."}),
-        )
-        return
-
-    if cmd == "toggle":
-        field = payload.get("f", "")
-        if field not in ALLOWED_FILTER_FIELDS:
-            await bot.api.messages.send_message_event_answer(
-                event_id=event.object.event_id,
-                user_id=uid,
-                peer_id=event.object.peer_id,
-                event_data=json.dumps({"type": "show_snackbar", "text": "⚠️ Неизвестный фильтр."}),
-            )
-            return
-        await db.toggle_server_filter(gid, field)
-        updated_srv = await db.get_server(gid)
-        await bot.api.messages.send_message_event_answer(
-            event_id=event.object.event_id,
-            user_id=uid,
-            peer_id=event.object.peer_id,
-            event_data=json.dumps({"type": "show_snackbar", "text": "✅ Фильтр обновлён!"}),
-        )
-        await bot.api.messages.edit(
-            peer_id=event.object.peer_id,
-            conversation_message_id=event.object.conversation_message_id,
-            message=format_server_card(updated_srv),
-            keyboard=build_server_keyboard(updated_srv),
-            dont_parse_links=1,
-        )
-        return
-
-    if cmd == "stats":
-        await bot.api.messages.send_message_event_answer(
-            event_id=event.object.event_id,
-            user_id=uid,
-            peer_id=event.object.peer_id,
-            event_data=json.dumps({"type": "show_snackbar", "text": "📊 Сводка сформирована!"}),
-        )
-        await bot.api.messages.send(
-            peer_id=event.object.peer_id,
-            message=await stats_text_with_names(srv),
-            random_id=new_random_id(),
-            dont_parse_links=1,
-        )
-        return
-
-    if cmd == "del_srv":
-        await db.delete_server(gid, uid, force=(uid in SUPER_ADMINS))
-        await bot.api.messages.send_message_event_answer(
-            event_id=event.object.event_id,
-            user_id=uid,
-            peer_id=event.object.peer_id,
-            event_data=json.dumps({"type": "show_snackbar", "text": "🗑 Сообщество отключено."}),
-        )
-        # Пустая inline-клавиатура снимает старые кнопки с сообщения
-        empty_kb = Keyboard(inline=True).get_json()
-        await bot.api.messages.edit(
-            peer_id=event.object.peer_id,
-            conversation_message_id=event.object.conversation_message_id,
-            message=f"🗑 Сообщество «{srv['group_name']}» отключено от уведомлений.",
-            keyboard=empty_kb,
-        )
-        return
-
-
-# ==============================================================================
-# ОДНОВРЕМЕННЫЙ ЗАПУСК ВЕБ-СЕРВЕРА CALLBACK API И LONG POLL БОТА
-# ==============================================================================
-async def cleanup_loop():
-    """Раз в час удаляет записи журнала старше трёх дней."""
-    while True:
-        await asyncio.sleep(3600)
-        try:
-            await db.cleanup_old_events()
+            await event.show_snackbar("Неизвестная команда кнопки")
         except Exception:
-            logger.exception("Ошибка чистки журнала событий")
+            pass
+    except Exception:
+        logger.exception("Ошибка обработки callback-кнопки")
 
 
-async def start_all():
-    global club_group_id
+# ---------- Запуск ----------
+
+async def resolve_club_id() -> None:
+    global CLUB_ID
+    r, e = await vk_raw("groups.getById", BOT_TOKEN, group_id=CLUB_GROUP)
+    if e or not r or not (r.get("groups") or []):
+        raise SystemExit(f"Не удалось определить клуб {CLUB_GROUP}: {e}")
+    CLUB_ID = r["groups"][0]["id"]
+    logger.info(f"Основной клуб для проверки доступа: {CLUB_GROUP} (id={CLUB_ID})")
+
+
+async def cleanup_loop() -> None:
+    while True:
+        await asyncio.sleep(6 * 3600)
+        try:
+            await db.prune_events(7)
+        except Exception:
+            logger.exception("Ошибка фоновой чистки журнала")
+        now = time.time()
+        for uid in list(_pending):
+            if now - _pending[uid]["ts"] > PENDING_TTL:
+                _pending.pop(uid, None)
+
+
+async def main() -> None:
     await db.init_db()
-
-    try:
-        res = await bot.api.utils.resolve_screen_name(screen_name=CLUB_GROUP)
-        if res and res.type.value == "group":
-            club_group_id = res.object_id
-            logger.info(f"Основной клуб для проверки доступа: {CLUB_GROUP} (id={club_group_id})")
-    except Exception as e:
-        logger.error(f"Не удалось определить ID клуба {CLUB_GROUP}: {e}")
+    await resolve_club_id()
 
     app = web.Application()
-    app.router.add_get("/", lambda req: web.Response(text="Callback API Bot is running"))
     app.router.add_post("/callback", handle_vk_callback)
-    app.router.add_post("/", handle_vk_callback)
-
+    app.router.add_get("/oauth", oauth_page)
+    app.router.add_post("/oauth_submit", oauth_submit)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
@@ -591,13 +764,8 @@ async def start_all():
     logger.info(f"HTTP-сервер Callback API запущен на порту {PORT}")
 
     asyncio.create_task(cleanup_loop())
-
-    try:
-        await bot.run_polling()
-    finally:
-        await runner.cleanup()
-        await db.close_db()
+    await bot.run_forever()
 
 
 if __name__ == "__main__":
-    asyncio.run(start_all())
+    asyncio.run(main())
