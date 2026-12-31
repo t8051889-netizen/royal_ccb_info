@@ -439,7 +439,9 @@ def kb_connect(gid: int, gname: str) -> str:
             "action": {"type": "open_link", "label": "✅ Подключить в 1 клик", "link": oauth_url},
             "color": "primary",
         }])
-    buttons.append([_cb(f"⚙️ {gname[:30]} (club{gid})", "noop", "secondary", gid)])
+    # Лимит VK: подпись кнопки не длиннее 40 символов.
+    # Название обрезаем до 25, id сообщества в подписи не нужен — он в payload.
+    buttons.append([_cb(f"⚙️ {gname[:25]}", "noop", "secondary", gid)])
     return json.dumps({"one_time": True, "buttons": buttons}, ensure_ascii=False)
 
 
@@ -556,12 +558,14 @@ async def is_club_member(uid: int) -> bool:
 
 
 async def handle_button(uid: int, peer: int, cmd: str, gid: int) -> None:
-    """Единый обработчик нажатий кнопок (и callback, и текстовых)."""
+    """Общая логика нажатий кнопок (и текстовых, и callback)."""
     if cmd == "noop":
         return
+
     if cmd == "connect":
         await vk_send(peer, HELP_CONNECT)
         return
+
     if cmd == "my":
         servers = await db.get_servers_by_owner(uid)
         if not servers:
@@ -571,6 +575,7 @@ async def handle_button(uid: int, peer: int, cmd: str, gid: int) -> None:
             await vk_send(peer, f"⚙️ Сообщество: {srv['name']} (club{srv['group_id']})\n"
                                 f"🌐 Сервер: {get_callback_endpoint()}", kb_server(srv))
         return
+
     if cmd == "stats_all":
         servers = await db.get_servers_by_owner(uid)
         if not servers:
@@ -579,6 +584,7 @@ async def handle_button(uid: int, peer: int, cmd: str, gid: int) -> None:
         for srv in servers:
             await vk_send(peer, await build_stats_text(srv))
         return
+
     if cmd in ("t_likes", "t_comments", "t_messages", "t_members", "stats", "off") and gid:
         srv = await db.get_server(gid)
         if not srv:
@@ -587,9 +593,11 @@ async def handle_button(uid: int, peer: int, cmd: str, gid: int) -> None:
         if srv["owner_id"] != uid and uid not in SUPER_ADMINS:
             await vk_send(peer, "⚠️ Управлять этим сообществом может только его владелец.")
             return
+
         if cmd == "stats":
             await vk_send(peer, await build_stats_text(srv))
             return
+
         if cmd == "off":
             if srv.get("community_token") and srv.get("api_server_id"):
                 _, d_err = await vk_raw("groups.deleteCallbackServer", srv["community_token"],
@@ -599,6 +607,7 @@ async def handle_button(uid: int, peer: int, cmd: str, gid: int) -> None:
             await db.delete_server(gid, uid, force=(uid in SUPER_ADMINS))
             await vk_send(peer, f"🗑 Сообщество «{srv['name']}» отключено, Callback-сервер удалён из VK.")
             return
+
         field = {"t_likes": "notify_likes", "t_comments": "notify_comments",
                  "t_messages": "notify_messages", "t_members": "notify_members"}[cmd]
         new_val = 0 if srv[field] else 1
@@ -607,6 +616,7 @@ async def handle_button(uid: int, peer: int, cmd: str, gid: int) -> None:
         await vk_send(peer, f"⚙️ {srv['name']}: оповещение {'включено ✅' if new_val else 'выключено ❌'}",
                       kb_server(srv))
         return
+
     await vk_send(peer, "Неизвестная команда кнопки")
 
 
@@ -615,9 +625,8 @@ async def on_message(message: Message):
     uid = message.from_id
     peer = message.peer_id
     text = (message.text or "").strip()
-    lower = text.lower()
 
-    # Нажатие текстовой кнопки: приходит message_new с payload и пустым текстом
+    # Нажатие текстовой кнопки: приходит message_new с payload
     raw_payload = getattr(message, "payload", None)
     if not raw_payload:
         try:
@@ -631,24 +640,31 @@ async def on_message(message: Message):
             payload = {}
         if isinstance(payload, dict) and payload.get("cmd"):
             logger.info(f"Нажата кнопка от user {uid}: cmd={payload.get('cmd')}, gid={payload.get('gid')}")
-            await handle_button(uid, peer, str(payload.get("cmd", "")), int(payload.get("gid") or 0))
+            await handle_button(uid, peer, str(payload.get("cmd", "")),
+                                int(payload.get("gid") or 0))
             return
 
     if not text:
         return
 
-    if lower.split() and lower.split()[0].replace(" ", "") in ("/start", "start", "начать"):
+    # «/ start» -> «/start»: если первый токен — одиночный слэш, склеиваем
+    tokens = text.split()
+    if tokens[0] == "/" and len(tokens) > 1:
+        text = "/" + " ".join(tokens[1:])
+    lower = text.lower()
+
+    if lower in ("/start", "start", "начать"):
         if not await is_club_member(uid):
             await vk_send(peer, GATE.format(club_link=f"https://vk.ru/{CLUB_GROUP}"))
             return
         await vk_send(peer, WELCOME, kb_main())
         return
 
-    if lower.split() and lower.split()[0].replace(" ", "") in ("/помощь", "/help", "помощь"):
+    if lower in ("/помощь", "/help", "помощь"):
         await vk_send(peer, HELP_CONNECT, kb_main())
         return
 
-    if lower.replace(" ", "").startswith("/подключить"):
+    if lower.startswith("/подключить"):
         parts = text.split()
         if len(parts) < 3:
             await vk_send(peer, HELP_CONNECT)
@@ -681,7 +697,7 @@ async def on_message(message: Message):
             ), kb_server(srv))
         return
 
-    if lower.replace(" ", "") == "/сюда":
+    if lower == "/сюда":
         if uid not in SUPER_ADMINS:
             await vk_send(peer, "⛔ Команда доступна только супер-админам.")
             return
@@ -689,7 +705,7 @@ async def on_message(message: Message):
         await vk_send(peer, "✅ Уведомления ваших сообществ теперь приходят в этот чат.")
         return
 
-    if lower.replace(" ", "") in ("/стата", "/stats"):
+    if lower in ("/стата", "/stats"):
         servers = await db.get_servers_by_owner(uid)
         if not servers:
             await vk_send(peer, "У вас пока нет подключённых сообществ.", kb_main())
@@ -736,6 +752,7 @@ async def on_callback(event: MessageEvent):
             payload = json.loads(payload or "{}")
         if not isinstance(payload, dict):
             return
+        logger.info(f"Callback-кнопка от user {event.user_id}: cmd={payload.get('cmd')}, gid={payload.get('gid')}")
         await handle_button(event.user_id, event.peer_id,
                             str(payload.get("cmd", "")), int(payload.get("gid") or 0))
     except Exception:
