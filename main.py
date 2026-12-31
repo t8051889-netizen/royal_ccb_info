@@ -17,7 +17,8 @@ import urllib.parse
 import aiohttp
 from aiohttp import web
 
-from vkbottle.bot import Bot, Message
+from vkbottle import GroupEventType
+from vkbottle.bot import Bot, Message, MessageEvent
 
 import database as db
 
@@ -639,7 +640,8 @@ async def on_message(message: Message):
         except Exception:
             pass
         await vk_send(peer, (
-            f"🔗 Сообщество найдено: «{gname}» (club{gid})\n\n"
+            f"🔗 Сообщество найдено: «{gname}» (club{gid})\n"
+            f"👥 {members}\n\n"
             "Нажмите кнопку ниже и подтвердите доступ в окне ВКонтакте — "
             "я сам настрою сервер и включу все уведомления за 2 секунды 👇"
         ), kb_connect(gid, gname))
@@ -648,8 +650,8 @@ async def on_message(message: Message):
 
 # ---------- Callback-кнопки ----------
 
-@bot.on.message_event()
-async def on_callback(event):
+@bot.on.raw_event(GroupEventType.MESSAGE_EVENT, dataclass=MessageEvent)
+async def on_callback(event: MessageEvent):
     try:
         payload = event.payload
         if isinstance(payload, str):
