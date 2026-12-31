@@ -35,15 +35,23 @@ club_member_cache: dict[int, tuple[bool, float]] = {}
 club_group_id: int = 0
 
 if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN не задан — запустите контейнер с переменной окружения BOT_TOKEN")
+    raise RuntimeError("BOT_TOKEN не задан — добавьте переменную окружения BOT_TOKEN в настройках контейнера")
 if not PUBLIC_URL:
-    raise RuntimeError("PUBLIC_URL не задан — без него пользователи получат нерабочий адрес Callback API")
+    raise RuntimeError("PUBLIC_URL не задан — добавьте переменную окружения PUBLIC_URL в настройках контейнера")
 
 bot = Bot(token=BOT_TOKEN)
 
 
 def new_random_id() -> int:
     return secrets.randbits(31)
+
+
+def actor_md(actor_id: int, name: str) -> str:
+    """Кликабельная ссылка на страницу: [id123|Имя] или [club123|Название]."""
+    safe = name.replace("[", "(").replace("]", ")").replace("|", "/")
+    if actor_id > 0:
+        return f"[id{actor_id}|{safe}]"
+    return f"[club{abs(actor_id)}|{safe}]"
 
 
 async def get_actor_name(actor_id: int) -> str:
@@ -67,6 +75,11 @@ async def get_actor_name(actor_id: int) -> str:
     except Exception:
         pass
     return f"id{actor_id}" if actor_id > 0 else f"club{abs(actor_id)}"
+
+
+async def get_actor_markdown(actor_id: int) -> str:
+    """Достаёт имя (с кэшем) и оборачивает в кликабельную ссылку VK."""
+    return actor_md(actor_id, await get_actor_name(actor_id))
 
 
 async def is_club_member(user_id: int) -> bool:
@@ -219,10 +232,10 @@ async def process_event(srv: dict, ev_type: str, obj: dict) -> None:
         if ev_type == "like_add":
             await db.record_daily_event(group_id, liker_id, "like")
             if srv["notify_likes"]:
-                actor = await get_actor_name(liker_id)
+                actor = await get_actor_markdown(liker_id)
                 notify_text = f"❤️ {g_name}: {actor} поставил(а) лайк на {label} {item_url}"
         elif srv["notify_likes"]:
-            actor = await get_actor_name(liker_id)
+            actor = await get_actor_markdown(liker_id)
             notify_text = f"🤍 {g_name}: {actor} убрал(а) лайк на {label} {item_url}"
 
     # Комментарии (стена, видео/клипы, фото, товары)
@@ -231,7 +244,7 @@ async def process_event(srv: dict, ev_type: str, obj: dict) -> None:
         if from_id != -group_id:
             await db.record_daily_event(group_id, from_id, "comment")
             if srv["notify_comments"]:
-                actor = await get_actor_name(from_id)
+                actor = await get_actor_markdown(from_id)
                 c_id = int(obj.get("id", 0))
                 c_text = (obj.get("text") or "").strip()
                 if ev_type == "wall_reply_new":
@@ -261,7 +274,7 @@ async def process_event(srv: dict, ev_type: str, obj: dict) -> None:
         if from_id > 0:
             await db.record_daily_event(group_id, from_id, "message")
             if srv["notify_messages"]:
-                actor = await get_actor_name(from_id)
+                actor = await get_actor_markdown(from_id)
                 cmid = msg_obj.get("conversation_message_id") or msg_obj.get("id") or ""
                 m_text = (msg_obj.get("text") or "").strip()
                 att_names = []
@@ -279,7 +292,7 @@ async def process_event(srv: dict, ev_type: str, obj: dict) -> None:
     elif ev_type in ("group_join", "group_leave"):
         u_id = int(obj.get("user_id", 0))
         if srv["notify_members"] and u_id > 0:
-            actor = await get_actor_name(u_id)
+            actor = await get_actor_markdown(u_id)
             if ev_type == "group_join":
                 notify_text = f"💚 {g_name}: {actor} вступил(а) в группу."
             else:
@@ -290,7 +303,7 @@ async def process_event(srv: dict, ev_type: str, obj: dict) -> None:
         from_id = int(obj.get("from_id", 0))
         p_id = int(obj.get("id", 0))
         if srv["notify_wall"]:
-            actor = await get_actor_name(from_id)
+            actor = await get_actor_markdown(from_id)
             notify_text = f"📝 {g_name}: {actor} предложил(а) запись: https://vk.com/wall-{group_id}_{p_id}"
 
     if notify_text:
@@ -315,6 +328,8 @@ async def handle_vk_callback(request: web.Request) -> web.Response:
     ev_type = data.get("type")
     group_id = abs(int(data.get("group_id", 0)))
     obj = data.get("object") or {}
+
+    logger.info(f"Callback: type={ev_type}, group={group_id}")
 
     srv = await db.get_server(group_id)
     if not srv:
@@ -384,7 +399,7 @@ async def handle_bot_messages(message: Message):
             "2. Скопируйте «Строку, которую должен вернуть сервер» (например, 707342c4).\n"
             "3. Отправьте мне команду:\n"
             "   /подключить [ссылка_на_группу] [строка_подтверждения]\n"
-            f"   (пример: /подключить https://vk.com/my_club 707342c4)\n"
+            "   (пример: /подключить https://vk.com/my_club 707342c4)\n"
             "4. Вставьте выданный мной адрес сервера в поле URL в настройках ВК и нажмите «Подтвердить».\n"
             "5. Во вкладке «Типы событий» отметьте галочками нужные уведомления.\n\n"
             "🛠 Доступные команды:\n"
@@ -400,8 +415,8 @@ async def handle_bot_messages(message: Message):
         parts = text.split()
         if len(parts) < 3:
             await message.answer(
-                f"❌ Укажите ссылку на вашу группу и строку подтверждения:\n"
-                f"/подключить https://vk.com/my_club код_подтверждения",
+                "❌ Укажите ссылку на вашу группу и строку подтверждения:\n"
+                "/подключить https://vk.com/my_club код_подтверждения",
                 dont_parse_links=1,
             )
             return
