@@ -1,15 +1,17 @@
 """
 Callback Hub — личный радар активности сообществ ВКонтакте.
 
-Подключение «в 1 клик»: пользователь присылает ссылку на сообщество,
-жмёт кнопку, разрешает доступ в окне VK — бот сам создаёт Callback-сервер,
-включает события и забирает код подтверждения (Implicit Flow, ключ сообщества).
+Подключение: пользователь присылает ссылку на сообщество, жмёт кнопку,
+разрешает доступ в окне VK, копирует адрес пустой страницы и присылает боту —
+бот сам создаёт Callback-сервер, включает события и забирает код подтверждения
+(Implicit Flow, redirect на oauth.vk.com/blank.html).
 """
 import asyncio
 import datetime
 import json
 import logging
 import os
+import re
 import secrets
 import time
 import urllib.parse
@@ -395,7 +397,7 @@ async def build_stats_text(srv: dict) -> str:
         else:
             for it in items[-5:]:
                 actor = await get_actor_markdown(it["actor_id"]) if it["actor_id"] else "—"
-                extra = f" — {it['text']}" if it['text'] else ""
+                extra = f" — {it['text']}" if it["text"] else ""
                 lines.append(f"   {actor}{extra}")
     return "\n".join(lines)
 
@@ -427,7 +429,7 @@ def kb_connect(gid: int, gname: str) -> str:
         params = {
             "client_id": VK_CLIENT_ID,
             "display": "page",
-            "redirect_uri": f"{PUBLIC_URL}/oauth",
+            "redirect_uri": "https://oauth.vk.com/blank.html",
             "scope": "manage",
             "response_type": "token",
             "v": "5.199",
@@ -435,7 +437,7 @@ def kb_connect(gid: int, gname: str) -> str:
         }
         oauth_url = "https://oauth.vk.ru/authorize?" + urllib.parse.urlencode(params)
         buttons.append([{
-            "action": {"type": "open_link", "label": "✅ Подключить в 1 клик", "link": oauth_url},
+            "action": {"type": "open_link", "label": "🔗 Подключить сообщество", "link": oauth_url},
         }])
     buttons.append([_cb(f"⚙️ {gname[:25]}", "noop", "secondary", gid)])
     return json.dumps({"one_time": True, "buttons": buttons}, ensure_ascii=False)
@@ -537,7 +539,9 @@ GATE = (
 HELP_CONNECT = (
     "🔌 Подключение Callback API.\n\n"
     "1️⃣ Отправьте мне ссылку на ваше сообщество (например https://vk.ru/ваша_группа) — "
-    "я выдам кнопку «Подключить в 1 клик».\n\n"
+    "я выдам кнопку авторизации.\n\n"
+    "2️⃣ В окне VK нажмите «Разрешить», скопируйте адрес открывшейся пустой страницы "
+    "и пришлите его мне — подключение завершится автоматически.\n\n"
     "Или подключите вручную:\n"
     "1. В сообществе: Управление → Дополнительно → Работа с API → Ключи доступа.\n"
     "2. Создайте ключ с правами «Управление сообществом» и «Сообщения сообщества».\n"
@@ -698,7 +702,29 @@ async def on_message(message: Message):
             await vk_send(peer, await build_stats_text(srv))
         return
 
-    # Ссылка на сообщество -> кнопка «Подключить в 1 клик»
+    # Ключ доступа с пустой страницы OAuth -> завершаем подключение
+    if "access_token=" in text:
+        m_tok = re.search(r"access_token=([A-Za-z0-9._\-]+)", text)
+        if m_tok:
+            m_uid = re.search(r"user_id=(\d+)", text)
+            if m_uid and int(m_uid.group(1)) != uid:
+                await vk_send(peer, "⚠️ Это ключ другого пользователя — нужен ваш. Нажмите кнопку ещё раз.")
+                return
+            token = m_tok.group(1)
+            p = _pending.pop(uid, None)
+            if not p or time.time() - p["ts"] > PENDING_TTL:
+                await vk_send(peer, "Сессия истекла — отправьте боту ссылку на сообщество ещё раз.", kb_main())
+                return
+            logger.info(f"Получен ключ OAuth от user {uid} для club{p['gid']}")
+            ok, msg, srv = await connect_community(p["gid"], p["gname"], uid, token)
+            if ok:
+                await vk_send(peer, msg, kb_server(srv))
+            else:
+                _pending[uid] = p
+                await vk_send(peer, msg)
+            return
+
+    # Ссылка на сообщество -> кнопка авторизации
     if ("vk.com/" in lower or "vk.ru/" in lower) and not lower.startswith("/"):
         logger.info(f"Распознана ссылка от user {uid}: {text[:100]}")
         group_info = await resolve_group_info(text)
@@ -720,8 +746,12 @@ async def on_message(message: Message):
         await vk_send(peer, (
             f"🔗 Сообщество найдено: «{gname}» (club{gid})\n"
             f"👥 {members}\n\n"
-            "Нажмите кнопку ниже и подтвердите доступ в окне ВКонтакте — "
-            "я сам настрою сервер и включу все уведомления за 2 секунды 👇"
+            "1️⃣ Нажмите кнопку ниже и в окне ВКонтакте нажмите «Разрешить».
+"
+            "2️⃣ После этого браузер откроет пустую страницу VK — скопируйте ВЕСЬ адрес "
+            "из адресной строки браузера (там будет access_token).
+"
+            "3️⃣ Пришлите его сюда одним сообщением — я сам настрою сервер и включу уведомления 👇"
         ), kb_connect(gid, gname))
         return
 
