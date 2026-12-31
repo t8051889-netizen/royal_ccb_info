@@ -46,7 +46,8 @@ if not PUBLIC_URL:
 if not CLUB_GROUP:
     raise SystemExit("Не задана переменная окружения CLUB_GROUP")
 if not VK_CLIENT_ID:
-    logger.warning("VK_CLIENT_ID не задан — кнопка «Подключить в 1 клик» работать не будет, только ручной /подключить")
+    logger.warning("VK_CLIENT_ID не задан — кнопка «Подключить в 1 клик» работать не будет, "
+                   "только ручной /подключить")
 
 bot = Bot(token=BOT_TOKEN)
 
@@ -82,6 +83,7 @@ async def vk_raw(method: str, token: str, **params):
 
 
 async def vk_send(peer_id: int, text: str, keyboard: str = None) -> None:
+    logger.info(f"Отправка peer {peer_id}: {text[:80]!r} (клавиатура: {'да' if keyboard else 'нет'})")
     params = {
         "peer_id": peer_id,
         "message": text,
@@ -250,6 +252,12 @@ async def handle_vk_callback(request: web.Request) -> web.Response:
     if srv.get("secret_key") and data.get("secret") != srv["secret_key"]:
         logger.warning(f"Callback club{group_id}: неверный secret — событие проигнорировано")
         return web.Response(text="ok")
+
+    # Секрет верный, значит сервер реально подключён в VK:
+    # чиним «застрявший» флаг подтверждения из старых версий
+    if not srv.get("confirmed", 0):
+        await db.set_confirmed(group_id, 1)
+        logger.info(f"Callback club{group_id}: сервер подтверждён по secret автоматически")
 
     asyncio.create_task(_safe_process_event(group_id, ev_type, obj))
     return web.Response(text="ok")
@@ -560,18 +568,20 @@ async def on_message(message: Message):
     if not text:
         return
 
-    if lower in ("/start", "start", "начать"):
+    # Устойчиво к опечаткам вроде "/ start" и лишним пробелам
+    compact = lower.replace(" ", "")
+    if compact in ("/start", "start", "/начать", "начать"):
         if not await is_club_member(uid):
             await vk_send(peer, GATE.format(club_link=f"https://vk.ru/{CLUB_GROUP}"))
             return
         await vk_send(peer, WELCOME, kb_main())
         return
 
-    if lower in ("/помощь", "/help", "помощь"):
+    if compact in ("/помощь", "помощь", "/help", "help"):
         await vk_send(peer, HELP_CONNECT, kb_main())
         return
 
-    if lower.startswith("/подключить"):
+    if compact.startswith("/подключить"):
         parts = text.split()
         if len(parts) < 3:
             await vk_send(peer, HELP_CONNECT)
@@ -604,7 +614,7 @@ async def on_message(message: Message):
             ), kb_server(srv))
         return
 
-    if lower == "/сюда":
+    if compact == "/сюда":
         if uid not in SUPER_ADMINS:
             await vk_send(peer, "⛔ Команда доступна только супер-админам.")
             return
@@ -612,7 +622,7 @@ async def on_message(message: Message):
         await vk_send(peer, "✅ Уведомления ваших сообществ теперь приходят в этот чат.")
         return
 
-    if lower in ("/стата", "/stats"):
+    if compact in ("/стата", "/stats", "стата", "stats"):
         servers = await db.get_servers_by_owner(uid)
         if not servers:
             await vk_send(peer, "У вас пока нет подключённых сообществ.", kb_main())
@@ -623,6 +633,7 @@ async def on_message(message: Message):
 
     # Ссылка на сообщество -> кнопка «Подключить в 1 клик»
     if ("vk.com/" in lower or "vk.ru/" in lower) and not lower.startswith("/"):
+        logger.info(f"Распознана ссылка от user {uid}: {text[:100]}")
         group_info = await resolve_group_info(text)
         if not group_info:
             await vk_send(peer, "❌ Не удалось распознать сообщество ВК. Проверьте ссылку.")
