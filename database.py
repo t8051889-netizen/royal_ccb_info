@@ -1,108 +1,86 @@
-import logging
+"""Хранилище Callback Hub: подключённые сообщества, события, настройки."""
 import os
 import sqlite3
-import time
-from datetime import datetime, timedelta
-from pathlib import Path
+import logging
+import datetime
+from typing import Optional
 
 import aiosqlite
-import pytz
 
 logger = logging.getLogger("CallbackHubDB")
 
-TIMEZONE = pytz.timezone("Europe/Moscow")
-DB_FILENAME = "callback_hub.db"
 
-
-def _resolve_data_dir() -> Path:
-    """Выбирает постоянное хранилище: DATA_DIR -> /app/data (Bothost) -> /data -> корень."""
-    candidates: list[Path] = []
-    env_dir = os.getenv("DATA_DIR")
-    if env_dir:
-        candidates.append(Path(env_dir))
-    candidates += [Path("/app/data"), Path("/data")]
-
-    for cand in candidates:
-        try:
-            cand.mkdir(parents=True, exist_ok=True)
-            probe = cand / ".write_test"
-            probe.write_text("ok")
-            probe.unlink()
-            return cand
-        except (OSError, PermissionError):
-            continue
-
+def _resolve_data_dir() -> str:
+    """Постоянное хранилище: переменная DATA_DIR -> /app/data (Bothost) -> /data -> корень."""
+    custom = os.environ.get("DATA_DIR")
+    if custom and os.path.isdir(custom):
+        return custom
+    if os.path.isdir("/app/data"):
+        return "/app/data"
+    if os.path.isdir("/data"):
+        return "/data"
     logger.warning(
-        "Постоянное хранилище недоступно (ни DATA_DIR, ни /app/data, ни /data) — "
-        "база лежит в корне контейнера и будет ПОТЕРЯНА при пересборке!"
+        "Том данных не найден - база лежит внутри контейнера и будет ПОТЕРЯНА при пересборке! "
+        "На Bothost постоянная папка монтируется в /app/data."
     )
-    return Path(".")
+    return "."
 
 
 DATA_DIR = _resolve_data_dir()
-DB_PATH = DATA_DIR / DB_FILENAME
+DB_PATH = os.path.join(DATA_DIR, "callback_hub.db")
 
-_conn: aiosqlite.Connection | None = None
+_conn: Optional[aiosqlite.Connection] = None
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS servers (
+    group_id        INTEGER PRIMARY KEY,
+    owner_id        INTEGER NOT NULL,
+    name            TEXT,
+    confirm_code    TEXT,
+    secret_key      TEXT,
+    notify_likes    INTEGER DEFAULT 1,
+    notify_comments INTEGER DEFAULT 1,
+    notify_messages INTEGER DEFAULT 1,
+    notify_members  INTEGER DEFAULT 1,
+    notify_wall     INTEGER DEFAULT 0,
+    confirmed       INTEGER DEFAULT 0,
+    community_token TEXT,
+    api_server_id   TEXT,
+    notify_peer     INTEGER,
+    created_at      TEXT
+);
+CREATE TABLE IF NOT EXISTS events (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id  INTEGER,
+    type      TEXT,
+    actor_id  INTEGER,
+    text      TEXT,
+    item_url  TEXT,
+    ts        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_events_group_ts ON events (group_id, ts);
+"""
 
 
 async def init_db() -> None:
-    """Открывает единственное соединение, создаёт таблицы и накатывает миграции."""
     global _conn
     logger.info(f"База данных: {DB_PATH}")
-
-    _conn = await aiosqlite.connect(str(DB_PATH))
-    _conn.row_factory = sqlite3.Row
+    _conn = await aiosqlite.connect(DB_PATH)
+    _conn.row_factory = aiosqlite.Row
     await _conn.execute("PRAGMA journal_mode=WAL")
-
-    await _conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS servers (
-            group_id INTEGER PRIMARY KEY,
-            group_name TEXT NOT NULL,
-            owner_id INTEGER NOT NULL,
-            confirm_code TEXT NOT NULL,
-            secret_key TEXT NOT NULL DEFAULT '',
-            confirmed INTEGER NOT NULL DEFAULT 0,
-            notify_likes INTEGER NOT NULL DEFAULT 1,
-            notify_comments INTEGER NOT NULL DEFAULT 1,
-            notify_messages INTEGER NOT NULL DEFAULT 1,
-            notify_members INTEGER NOT NULL DEFAULT 1,
-            notify_wall INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL
-        )
-        """
-    )
-
-    # Миграция для баз, созданных до появления колонки confirmed
-    cursor = await _conn.execute("PRAGMA table_info(servers)")
-    columns = {row[1] for row in await cursor.fetchall()}
-    if "confirmed" not in columns:
-        await _conn.execute("ALTER TABLE servers ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0")
-        logger.info("Добавлена колонка servers.confirmed")
-
-    await _conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS recipients (
-            group_id INTEGER NOT NULL,
-            peer_id INTEGER NOT NULL,
-            PRIMARY KEY (group_id, peer_id)
-        )
-        """
-    )
-    await _conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS event_log (
-            group_id INTEGER NOT NULL,
-            actor_id INTEGER NOT NULL,
-            category TEXT NOT NULL,
-            day TEXT NOT NULL,
-            count INTEGER NOT NULL DEFAULT 1,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (group_id, actor_id, category, day)
-        )
-        """
-    )
-    await _conn.execute("CREATE INDEX IF NOT EXISTS idx_event_log_day ON event_log (day)")
+    await _conn.executescript(_SCHEMA)
+    # Миграции для баз, созданных старыми версиями
+    cur = await _conn.execute("PRAGMA table_info(servers)")
+    cols = {row["name"] for row in await cur.fetchall()}
+    for col, ddl in (
+        ("confirmed", "ALTER TABLE servers ADD COLUMN confirmed INTEGER DEFAULT 0"),
+        ("community_token", "ALTER TABLE servers ADD COLUMN community_token TEXT"),
+        ("api_server_id", "ALTER TABLE servers ADD COLUMN api_server_id TEXT"),
+        ("notify_peer", "ALTER TABLE servers ADD COLUMN notify_peer INTEGER"),
+    ):
+        if col not in cols:
+            await _conn.execute(ddl)
+            logger.info(f"Добавлена колонка servers.{col}")
     await _conn.commit()
 
 
@@ -113,158 +91,110 @@ async def close_db() -> None:
         _conn = None
 
 
-def _row_to_server(row) -> dict:
-    return {
-        "group_id": row["group_id"],
-        "group_name": row["group_name"],
-        "owner_id": row["owner_id"],
-        "confirm_code": row["confirm_code"],
-        "secret_key": row["secret_key"],
-        "confirmed": bool(row["confirmed"]),
-        "notify_likes": bool(row["notify_likes"]),
-        "notify_comments": bool(row["notify_comments"]),
-        "notify_messages": bool(row["notify_messages"]),
-        "notify_members": bool(row["notify_members"]),
-        "notify_wall": bool(row["notify_wall"]),
-    }
+def _row_to_dict(row) -> dict:
+    return dict(row) if row is not None else {}
 
 
-async def get_server(group_id: int) -> dict | None:
-    cursor = await _conn.execute("SELECT * FROM servers WHERE group_id = ?", (group_id,))
-    row = await cursor.fetchone()
-    return _row_to_server(row) if row else None
-
-
-async def add_or_update_server(group_id: int, owner_id: int, group_name: str,
-                               confirm_code: str, secret_key: str = "") -> None:
-    now = datetime.now(TIMEZONE).isoformat(timespec="seconds")
+async def add_or_update_server(
+    group_id: int,
+    owner_id: int,
+    name: str,
+    confirm_code: str,
+    secret_key: str,
+    community_token: Optional[str] = None,
+    notify_peer: Optional[int] = None,
+) -> None:
     await _conn.execute(
-        """
-        INSERT INTO servers (group_id, group_name, owner_id, confirm_code, secret_key, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(group_id) DO UPDATE SET
-            group_name = excluded.group_name,
-            owner_id = excluded.owner_id,
-            confirm_code = excluded.confirm_code,
-            secret_key = excluded.secret_key,
-            confirmed = 0
-        """,
-        (group_id, group_name, owner_id, confirm_code, secret_key, now),
+        """INSERT INTO servers
+               (group_id, owner_id, name, confirm_code, secret_key,
+                community_token, notify_peer, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(group_id) DO UPDATE SET
+               owner_id = excluded.owner_id,
+               name = excluded.name,
+               confirm_code = excluded.confirm_code,
+               secret_key = excluded.secret_key,
+               community_token = COALESCE(excluded.community_token, servers.community_token),
+               notify_peer = COALESCE(excluded.notify_peer, servers.notify_peer)""",
+        (group_id, owner_id, name, confirm_code, secret_key,
+         community_token, notify_peer,
+         datetime.datetime.now().isoformat(timespec="seconds")),
     )
     await _conn.commit()
 
 
-async def mark_server_confirmed(group_id: int) -> None:
-    await _conn.execute("UPDATE servers SET confirmed = 1 WHERE group_id = ?", (group_id,))
-    await _conn.commit()
+async def get_server(group_id: int) -> dict:
+    cur = await _conn.execute("SELECT * FROM servers WHERE group_id = ?", (group_id,))
+    return _row_to_dict(await cur.fetchone())
 
 
-async def toggle_server_filter(group_id: int, field: str) -> None:
-    if field not in {"notify_likes", "notify_comments", "notify_messages", "notify_members", "notify_wall"}:
-        raise ValueError(f"Недопустимое поле фильтра: {field}")
-    await _conn.execute(
-        f"UPDATE servers SET {field} = CASE WHEN {field} = 1 THEN 0 ELSE 1 END WHERE group_id = ?",
-        (group_id,),
-    )
-    await _conn.commit()
+async def get_servers_by_owner(owner_id: int) -> list:
+    cur = await _conn.execute("SELECT * FROM servers WHERE owner_id = ? ORDER BY group_id", (owner_id,))
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def get_all_servers() -> list:
+    cur = await _conn.execute("SELECT * FROM servers")
+    return [dict(r) for r in await cur.fetchall()]
 
 
 async def delete_server(group_id: int, user_id: int, force: bool = False) -> bool:
-    cursor = await _conn.execute("SELECT owner_id FROM servers WHERE group_id = ?", (group_id,))
-    row = await cursor.fetchone()
-    if not row:
+    srv = await get_server(group_id)
+    if not srv:
         return False
-    if not force and row["owner_id"] != user_id:
+    if not force and srv["owner_id"] != user_id:
         return False
     await _conn.execute("DELETE FROM servers WHERE group_id = ?", (group_id,))
-    await _conn.execute("DELETE FROM recipients WHERE group_id = ?", (group_id,))
     await _conn.commit()
     return True
 
 
-async def get_user_servers(owner_id: int) -> list[dict]:
-    cursor = await _conn.execute(
-        "SELECT * FROM servers WHERE owner_id = ? ORDER BY created_at", (owner_id,)
-    )
-    rows = await cursor.fetchall()
-    return [_row_to_server(row) for row in rows]
+async def set_confirmed(group_id: int, value: int = 1) -> None:
+    await _conn.execute("UPDATE servers SET confirmed = ? WHERE group_id = ?", (value, group_id))
+    await _conn.commit()
 
 
-async def add_recipient(group_id: int, peer_id: int) -> None:
+async def set_notify_flag(group_id: int, field: str, value: int) -> None:
+    allowed = {"notify_likes", "notify_comments", "notify_messages", "notify_members", "notify_wall"}
+    if field not in allowed:
+        raise ValueError(field)
+    await _conn.execute(f"UPDATE servers SET {field} = ? WHERE group_id = ?", (value, group_id))
+    await _conn.commit()
+
+
+async def set_notify_peer_for_owner(owner_id: int, peer_id: int) -> None:
+    await _conn.execute("UPDATE servers SET notify_peer = ? WHERE owner_id = ?", (peer_id, owner_id))
+    await _conn.commit()
+
+
+async def set_server_api_id(group_id: int, server_id) -> None:
+    await _conn.execute("UPDATE servers SET api_server_id = ? WHERE group_id = ?",
+                        (str(server_id), group_id))
+    await _conn.commit()
+
+
+async def add_event(group_id: int, ev_type: str, actor_id: int,
+                    text: str = "", item_url: str = "") -> None:
     await _conn.execute(
-        "INSERT OR IGNORE INTO recipients (group_id, peer_id) VALUES (?, ?)",
-        (group_id, peer_id),
+        "INSERT INTO events (group_id, type, actor_id, text, item_url, ts) VALUES (?, ?, ?, ?, ?, ?)",
+        (group_id, ev_type, actor_id, (text or "")[:300], item_url or "",
+         datetime.datetime.now().isoformat(timespec="seconds")),
     )
     await _conn.commit()
 
 
-async def get_recipients(group_id: int) -> list[int]:
-    cursor = await _conn.execute(
-        "SELECT peer_id FROM recipients WHERE group_id = ?", (group_id,)
+async def get_today_events(group_id: int) -> list:
+    today = datetime.date.today().isoformat()
+    cur = await _conn.execute(
+        "SELECT * FROM events WHERE group_id = ? AND substr(ts, 1, 10) = ? ORDER BY id",
+        (group_id, today),
     )
-    return [row["peer_id"] for row in await cursor.fetchall()]
+    return [dict(r) for r in await cur.fetchall()]
 
 
-def _today_key() -> str:
-    return datetime.now(TIMEZONE).strftime("%Y-%m-%d")
-
-
-async def record_daily_event(group_id: int, actor_id: int, category: str) -> None:
-    now = datetime.now(TIMEZONE)
-    await _conn.execute(
-        """
-        INSERT INTO event_log (group_id, actor_id, category, day, count, updated_at)
-        VALUES (?, ?, ?, ?, 1, ?)
-        ON CONFLICT(group_id, actor_id, category, day) DO UPDATE SET
-            count = count + 1,
-            updated_at = excluded.updated_at
-        """,
-        (group_id, actor_id, category, _today_key(), now.isoformat(timespec="seconds")),
-    )
+async def prune_events(days: int = 7) -> None:
+    cutoff = (datetime.datetime.now() - datetime.timedelta(days=days)).isoformat(timespec="seconds")
+    cur = await _conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
     await _conn.commit()
-
-
-async def get_daily_stats(group_id: int) -> dict:
-    day = _today_key()
-    cursor = await _conn.execute(
-        "SELECT SUM(count) AS total FROM event_log WHERE group_id = ? AND day = ?",
-        (group_id, day),
-    )
-    row = await cursor.fetchone()
-    total = int(row["total"] or 0)
-
-    cursor = await _conn.execute(
-        "SELECT MAX(updated_at) AS last FROM event_log WHERE group_id = ? AND day = ?",
-        (group_id, day),
-    )
-    row = await cursor.fetchone()
-    last_raw = row["last"] if row else None
-    if last_raw:
-        try:
-            last_time = datetime.fromisoformat(last_raw).strftime("%H:%M:%S")
-        except ValueError:
-            last_time = "—"
-    else:
-        last_time = "—"
-
-    top: dict[str, list[tuple[int, int]]] = {}
-    for category in ("comment", "like", "message"):
-        cursor = await _conn.execute(
-            """
-            SELECT actor_id, SUM(count) AS cnt FROM event_log
-            WHERE group_id = ? AND day = ? AND category = ?
-            GROUP BY actor_id ORDER BY cnt DESC LIMIT 5
-            """,
-            (group_id, day, category),
-        )
-        top[category] = [(int(r["actor_id"]), int(r["cnt"])) for r in await cursor.fetchall()]
-
-    return {"date": day, "total": total, "last_time": last_time, "top": top}
-
-
-async def cleanup_old_events(keep_days: int = 3) -> None:
-    cutoff = (datetime.now(TIMEZONE) - timedelta(days=keep_days)).strftime("%Y-%m-%d")
-    cursor = await _conn.execute("DELETE FROM event_log WHERE day < ?", (cutoff,))
-    await _conn.commit()
-    if cursor.rowcount:
-        logger.info(f"Чистка журнала: удалено записей старше {keep_days} дней: {cursor.rowcount}")
+    if cur.rowcount:
+        logger.info(f"Чистка журнала: удалено {cur.rowcount} записей старше {days} дней")
