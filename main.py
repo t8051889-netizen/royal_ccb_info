@@ -766,7 +766,7 @@ async def main() -> None:
     logger.info(f"HTTP-сервер Callback API запущен на порту {PORT}")
 
     asyncio.create_task(cleanup_loop())
-    await bot.run_forever()
+    await bot.run_polling()
 
 
 if __name__ == "__main__":
